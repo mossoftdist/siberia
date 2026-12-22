@@ -1,0 +1,4280 @@
+# siberia.su - Siberia, a small spreadsheet for USSR on a Petersburg canvas.
+#
+#     ussr src/siberia/siberia.su [file.fods|file.csv]
+#
+# Files are OpenDocument in its flat, single-XML form (.fods), which
+# LibreOffice and other ODF programs open and save; sheets also read and
+# write CSV. The document editor that used to be `siberia.su --pad` is
+# Novosibirsk (src/novosibirsk/novosibirsk.su): it defines SB_PAD and
+# includes this file for the shared parts (helpers, XML, dialogs, events),
+# so the pad hooks here sit under $ifdef SB_PAD.
+#
+# The engine (cells, formulas, files) works without a window and is what
+# tests/siberia_test.su checks. Public API:
+#   sbsetup(r):                   -> types and starting state; call first
+#   sbinitialize(canvas): window mode  -> sbsetup, toolbar and canvas
+#   sbsheetreset(r):              -> an empty sheet
+#   sbset(r): name text           -> sets a cell ("B3") to typed text
+#   sbget(r): name                -> the cell's typed text
+#   sbshow(r): name               -> the cell's value as displayed
+#   sbsheetfods(r): / sbsheetcsv(r):        -> the sheet as file text
+#   sbsheetload(r): text kind     -> loads "fods" or "csv" text; "" or why not
+#
+# Callbacks are separate processes, so the state lives in the hash
+# namespace (sb_*): the sheet's cells are SbCell structs in sb_cells.
+$once
+$include "../petersburg/petersburg.su"
+$include "../petersburg/filedialog.su"
+$include "../petersburg/savechanges.su"
+$include "../petersburg/printpreview.su"
+$include "../petersburg/manual-events.su"
+$include "../petersburg/recent.su"
+$include "../petersburg/scrollbar.su"
+$include "../libs/strings.su"
+$include "../libs/math.su"
+
+$define SB_COLS 52
+$define SB_ROWS 2000
+# cells in a sheet (SB_ROWS * SB_COLS): past it an index is on another sheet
+$define SB_CELLS 104000
+$define SB_TABH 24
+$define SB_COLW 96
+$define SB_ROWH 22
+$define SB_HEADW 48
+$define SB_BARH 28
+$define SB_STATUSH 22
+# the sheet tabs (SB_TABH, sheets.su) and the status bar under the grid
+$define SB_FOOTH 46
+$define SB_UIPX 14
+$define SB_MARGIN 56
+$define SB_WIDTH 960
+$define SB_HEIGHT 640
+
+$define SB_KEY_ESC 256
+$define SB_KEY_ENTER 257
+$define SB_KEY_TAB 258
+$define SB_KEY_BACKSPACE 259
+$define SB_KEY_DELETE 261
+$define SB_KEY_RIGHT 262
+$define SB_KEY_LEFT 263
+$define SB_KEY_DOWN 264
+$define SB_KEY_UP 265
+$define SB_KEY_PAGE_UP 266
+$define SB_KEY_PAGE_DOWN 267
+$define SB_KEY_HOME 268
+$define SB_KEY_END 269
+$define SB_KEY_F1 290
+$define SB_KEY_F2 291
+$define SB_KEY_KP_ENTER 335
+
+$include "more.su"
+$include "edit.su"
+$include "format.su"
+$include "sheets.su"
+
+# --- small helpers ----------------------------------------------------------
+
+# Declares the types and gives every piece of state its starting value;
+# call it once before anything else.
+sbsetup(r): [
+    set(pp_dialog): null!
+    struct(SbCell): "text:string" "value:any" "gen:number" "style:number"
+$ifdef SB_PAD
+    struct(SbFamily): "name:string" "key:string" "regular:string" "bold:string" "italic:string" "bolditalic:string"
+    struct(SbPara): "text:string" "align:string"
+$endif
+    struct(SbParse): "toks:vector" "pos:number"
+    struct(SbRow): "cells:vector"
+    struct(SbSheet): "name:string" "rows:vector" "maxrow:number" "maxcol:number" "row:number" "col:number" "top:number" "left:number" "arow:number" "acol:number" "widths:any"
+    sbstate(r):
+]
+
+# Every piece of state back to its starting value (an empty sheet, with
+# Novosibirsk an empty document, no file).
+sbstate(r): [
+    new(blank): "SbCell" "" null 0 0
+    set(sb_blank): blank!
+    set(sb_window): 0!
+    set(sb_canvas): 0!
+    set(sb_mode): "sheet"!
+    set(sb_path): ""!
+    set(sb_dirty): false!
+    set(sb_quitting): false!
+    set(sb_message): ""!
+    set(sb_status_left): ""!
+    set(sb_dialog): ""!
+    set(sb_dlg_text): ""!
+    set(sb_dlg_next): ""!
+    set(sb_shift): false!
+    set(sb_ctrl): false!
+    set(sb_alt): false!
+    set(sb_uifont): 0!
+    vec(cell_fonts): ""
+    push(_): cell_fonts 0
+    push(_): cell_fonts 0
+    push(_): cell_fonts 0
+    push(_): cell_fonts 0
+    set(sb_cell_fonts): cell_fonts!
+    set(sb_rgb_busy): false!
+    set(sb_last_style): -1!
+    set(sb_resize_col): -1!
+    set(sb_resize_x): 0!
+    set(sb_resize_width): SB_COLW!
+    set(sb_filemenu): 0!
+    set(sb_drag): false!
+    # a scrollbar thumb being dragged: "v", "h" (the sheet), "p" (the
+    # pad) or ""; where in the thumb it was taken; the total it showed
+    set(sb_bar): ""!
+    set(sb_bar_grab): 0!
+    set(sb_bar_total): 0!
+    set(sb_drag_row): 0!
+    set(sb_drag_col): 0!
+    vec(v): ""
+    set(sb_buttons): v!
+    vec(v): ""
+    set(sb_rows): v!
+    set(sb_gen): 1!
+    set(sb_maxrow): {0 - 1}!
+    set(sb_maxcol): {0 - 1}!
+    set(sb_row): 0!
+    set(sb_col): 0!
+    set(sb_top): 0!
+    set(sb_left): 0!
+    set(sb_edit): false!
+    set(sb_buf): ""!
+    # the pad's view follows its cursor; the shared key handlers set it
+    set(sb_pfollow): true!
+    sbm_state(_):
+    sbe_state(_):
+    sbs_state(_):
+$ifdef SB_PAD
+    sb_pad_probe(_):
+$endif
+$ifdef SB_PAD
+    vec(v): ""
+    set(sb_families): v!
+    set(sb_family): ""!
+    set(sb_size): 12!
+    set(sb_bold): false!
+    set(sb_italic): false!
+    set(sb_pfont): 0!
+    set(sb_ppx): 16!
+    set(sb_pwidth): 600!
+    set(sb_plines_visible): 20!
+    vec(v): ""
+    set(sb_plines): v!
+    set(sb_picker): false!
+    set(sb_pick): 0!
+    set(sb_pick_top): 0!
+    sbpadreset(_):
+$endif
+    set(r): 0
+]
+
+sb_minus_one(r): [
+    set(r): {0 - 1}
+]
+
+sb_is_number(r): v [
+    typeof(t): v
+    set(r): {t = "integer" || t = "real"}
+]
+
+sb_starts(r): s prefix [
+    len(n): s
+    len(m): prefix
+    set(r): false
+    if(_): {m <= n} [
+        slice(head): s 0 m
+        set(r): {head = prefix}
+    ]
+]
+
+sb_ends(r): s suffix [
+    len(n): s
+    len(m): suffix
+    set(r): false
+    if(_): {m <= n} [
+        slice(tail): s {n - m} m
+        set(r): {tail = suffix}
+    ]
+]
+
+sb_upper(r): s [
+    set(r): ""
+    len(n): s
+    set(i): 0
+    set(from): 0
+    while(_): {i < n} [
+        byte(b): s i
+        if(_): {b >= 97 && b <= 122} [
+            slice(run): s from {i - from}
+            chr(c): {b - 32}
+            concat(r): r run c
+            set(from): {i + 1}
+        ]
+        set(i): {i + 1}
+    ]
+    slice(run): s from {n - from}
+    concat(r): r run
+]
+
+# -1, 0 or 1: a against b, bytes compared without regard to ASCII case.
+sb_compare_text(r): a b [
+    str_lower(x): a
+    str_lower(y): b
+    len(n): x
+    len(m): y
+    set(r): 0
+    set(i): 0
+    while(_): {r = 0 && i < n && i < m} [
+        byte(p): x i
+        byte(q): y i
+        if(_): {p < q} [ sb_minus_one(r): ]
+        elif(_): {p > q} [ set(r): 1 ]
+        set(i): {i + 1}
+    ]
+    if(_): {r = 0 && n < m} [ sb_minus_one(r): ]
+    if(_): {r = 0 && n > m} [ set(r): 1 ]
+]
+
+# UTF-8 text of one code point.
+sb_utf8(r): cp [
+    if(_): {cp < 128} [ chr(r): cp ]
+    else(_): [
+        vec(v): ""
+        if(_): {cp < 2048} [
+            push(_): v {192 | (cp >> 6)}
+        ]
+        elif(_): {cp < 65536} [
+            push(_): v {224 | (cp >> 12)}
+            push(_): v {128 | ((cp >> 6) & 63)}
+        ]
+        else(_): [
+            push(_): v {240 | (cp >> 18)}
+            push(_): v {128 | ((cp >> 12) & 63)}
+            push(_): v {128 | ((cp >> 6) & 63)}
+        ]
+        push(_): v {128 | (cp & 63)}
+        utf8_from_bytes(r): v
+    ]
+]
+
+# Text without its last character.
+sb_drop_last(r): s [
+    len(n): s
+    set(r): s
+    if(_): {n > 0} [
+        utf8_prev(i): s n
+        slice(r): s 0 i
+    ]
+]
+
+sb_basename(r): path [
+    len(n): path
+    set(i): n
+    set(go): {i > 0}
+    while(_): go [
+        byte(b): path {i - 1}
+        if(_): {b = 47 || b = 92} [ set(go): false ]
+        else(_): [
+            set(i): {i - 1}
+            set(go): {i > 0}
+        ]
+    ]
+    slice(r): path i {n - i}
+]
+
+# Lower-case extension with its dot (".fods"), or "".
+sb_extension(r): path [
+    sb_basename(name): path
+    len(n): name
+    set(r): ""
+    set(i): {n - 1}
+    set(go): {i > 0}
+    while(_): go [
+        byte(b): name i
+        if(_): {b = 46} [
+            slice(ext): name i {n - i}
+            str_lower(r): ext
+            set(go): false
+        ]
+        else(_): [
+            set(i): {i - 1}
+            set(go): {i > 0}
+        ]
+    ]
+]
+
+# Whole file, or null when it cannot be read.
+sb_read(r): path [
+    set(r): null
+    file_exists(e): path
+    if(_): e [
+        open_file(h): path "rb"
+        if(_): {h >= 0} [
+            read_file(r): h
+            close_file(_): h
+        ]
+    ]
+]
+
+# true when the text was written.
+sb_write(r): path text [
+    set(r): false
+    open_file(h): path "wb"
+    if(_): {h >= 0} [
+        len(n): text
+        write_file(w): h text
+        close_file(_): h
+        set(r): {w = n}
+    ]
+]
+
+# --- values -----------------------------------------------------------------
+# A cell value is null (empty), a number, a string, a boolean or an error:
+# a string starting with byte 1, then the name ("#DIV/0!").
+
+sb_err(r): name [
+    chr(r): 1
+    concat(r): r name
+]
+
+sb_is_err(r): v [
+    set(r): false
+    typeof(t): v
+    if(_): {t = "string"} [
+        len(n): v
+        if(_): {n > 0} [
+            byte(b): v 0
+            set(r): {b = 1}
+        ]
+    ]
+]
+
+# A number with up to 10 significant digits.
+sb_fmt(r): x [
+    typeof(t): x
+    if(_): {t = "integer"} [
+        str_from_int(r): x
+        return(_): r
+    ]
+    if(_): {x != x || x - x != 0.0} [
+        set(r): "#NUM!"
+        return(_): r
+    ]
+    set(ax): x
+    if(_): {x < 0} [ set(ax): {0 - x} ]
+    if(_): {ax = 0} [
+        set(r): "0"
+        return(_): r
+    ]
+    if(_): {ax >= 1000000000000000.0 || ax < 0.000001} [
+        set(e): 0
+        set(m): ax
+        while(_): {m >= 10} [
+            set(m): {m / 10}
+            set(e): {e + 1}
+        ]
+        while(_): {m < 1} [
+            set(m): {m * 10}
+            set(e): {e - 1}
+        ]
+        str_from_number(ms): m 9
+        if(_): {ms = "10"} [
+            set(ms): "1"
+            set(e): {e + 1}
+        ]
+        str_from_int(es): e
+        set(r): ""
+        if(_): {x < 0} [ set(r): "-" ]
+        concat(r): r ms "E" es
+        return(_): r
+    ]
+    set(k): 1
+    set(p): 10.0
+    while(_): {ax >= p} [
+        set(p): {p * 10}
+        set(k): {k + 1}
+    ]
+    set(d): {10 - k}
+    if(_): {ax < 1} [ set(d): 10 ]
+    if(_): {d < 0} [ set(d): 0 ]
+    str_from_number(r): x d
+]
+
+# A value as the cell shows it.
+sb_show_value(r): v [
+    typeof(t): v
+    set(r): ""
+    if(_): {t = "integer" || t = "real"} [ sb_fmt(r): v ]
+    elif(_): {t = "boolean"} [
+        set(r): "FALSE"
+        if(_): v [ set(r): "TRUE" ]
+    ]
+    elif(_): {t = "string"} [
+        sb_is_err(e): v
+        set(r): v
+        if(_): e [
+            len(n): v
+            slice(r): v 1 {n - 1}
+        ]
+    ]
+    elif(_): {t = "vector"} [ set(r): "#VALUE!" ]
+]
+
+# A value as a number for arithmetic, or an error.
+sb_num(r): v [
+    typeof(t): v
+    set(r): v
+    if(_): {t = "null"} [ set(r): 0 ]
+    elif(_): {t = "boolean"} [
+        set(r): 0
+        if(_): v [ set(r): 1 ]
+    ]
+    elif(_): {t = "vector"} [ sb_err(r): "#VALUE!" ]
+    elif(_): {t = "string"} [
+        sb_is_err(e): v
+        if(_): {e = false} [
+            str_trim(s): v
+            if(_): {s = ""} [ set(r): 0 ]
+            else(_): [
+                str_to_number(r): s
+                typeof(t2): r
+                if(_): {t2 = "null"} [ sb_err(r): "#VALUE!" ]
+            ]
+        ]
+    ]
+]
+
+sb_text_of(r): v [
+    sb_is_number(n): v
+    if(_): n [ sb_fmt(r): v ]
+    else(_): [ sb_show_value(r): v ]
+]
+
+# --- cells ------------------------------------------------------------------
+
+# Column letters: 0 -> A, 25 -> Z, 26 -> AA.
+sb_colname(r): c [
+    set(r): ""
+    set(n): {c + 1}
+    while(_): {n > 0} [
+        set(m): {(n - 1) % 26}
+        chr(ch): {65 + m}
+        concat(r): ch r
+        str_trunc(n): {(n - 1 - m) / 26}
+    ]
+]
+
+sb_cellname(r): index [
+    set(col): {index % SB_COLS}
+    str_trunc(row): {(index - col) / SB_COLS}
+    sb_colname(r): col
+    str_from_int(rs): {row + 1}
+    concat(r): r rs
+]
+
+# Cell index of a reference ("B3", "$B$3"); -1 when it is not one, -2
+# when it is shaped like one but lies outside the sheet.
+sb_ref(r): s [
+    sb_minus_one(r):
+    len(n): s
+    set(i): 0
+    set(col): 0
+    set(letters): 0
+    set(row): 0
+    set(digits): 0
+    if(_): {n > 0} [
+        byte(b): s 0
+        if(_): {b = 36} [ set(i): 1 ]
+    ]
+    set(go): {i < n}
+    while(_): go [
+        byte(b): s i
+        if(_): {b >= 97 && b <= 122} [ set(b): {b - 32} ]
+        if(_): {b >= 65 && b <= 90 && letters < 3} [
+            set(col): {col * 26 + b - 64}
+            set(letters): {letters + 1}
+            set(i): {i + 1}
+            set(go): {i < n}
+        ]
+        else(_): [ set(go): false ]
+    ]
+    if(_): {i < n} [
+        byte(b): s i
+        if(_): {b = 36} [ set(i): {i + 1} ]
+    ]
+    set(go): {i < n}
+    while(_): go [
+        byte(b): s i
+        if(_): {b >= 48 && b <= 57 && digits < 8} [
+            set(row): {row * 10 + b - 48}
+            set(digits): {digits + 1}
+            set(i): {i + 1}
+            set(go): {i < n}
+        ]
+        else(_): [ set(go): false ]
+    ]
+    if(_): {letters > 0 && digits > 0 && i = n} [
+        set(r): {0 - 2}
+        if(_): {row >= 1 && row <= SB_ROWS && col <= SB_COLS} [
+            set(r): {(row - 1) * SB_COLS + col - 1}
+        ]
+    ]
+]
+
+# Rows (SbRow in sb_rows) get their cells on the first write; until then
+# every cell of the row is the shared empty cell sb_blank. Allocating the
+# whole grid up front is slow, and slower again while a previous grid is
+# still waiting for the collector.
+sbsheetreset(r): [
+    sbs_reset(_):
+    set(rows): sb_rows?
+    len(n): rows
+    if(_): {n = 0} [
+        set(i): 0
+        while(_): {i < SB_ROWS} [
+            vec(cells): "SbCell"
+            new(row): "SbRow" cells
+            push(_): rows row
+            set(i): {i + 1}
+        ]
+    ]
+    else(_): [
+        set(maxrow): sb_maxrow?
+        set(i): 0
+        while(_): {i <= maxrow} [
+            at(row): rows i
+            vec(cells): "SbCell"
+            setf(_): row "cells" cells
+            set(i): {i + 1}
+        ]
+    ]
+    set(sb_gen): 1!
+    set(sb_maxrow): {0 - 1}!
+    set(sb_maxcol): {0 - 1}!
+    set(r): 0
+]
+
+sb_cell(r): index [
+    set(rows): sb_rows?
+    if(_): {index >= SB_CELLS} [
+        str_trunc(sheet): {index / SB_CELLS}
+        sbs_rows(rows): {sheet - 1}
+        set(index): {index % SB_CELLS}
+        typeof(rt): rows
+        if(_): {rt != "vector"} [
+            set(r): sb_blank?
+            return(r): r
+        ]
+    ]
+    set(col): {index % SB_COLS}
+    str_trunc(rn): {(index - col) / SB_COLS}
+    at(row): rows rn
+    getf(cells): row "cells"
+    len(n): cells
+    if(_): {n = 0} [ set(r): sb_blank? ] else(_): [ at(r): cells col ]
+]
+
+# The cell itself, giving its row cells when it has none yet.
+sb_cell_for_write(r): index [
+    set(rows): sb_rows?
+    if(_): {index >= SB_CELLS} [
+        str_trunc(sheet): {index / SB_CELLS}
+        sbs_rows(rows): {sheet - 1}
+        set(index): {index % SB_CELLS}
+    ]
+    set(col): {index % SB_COLS}
+    str_trunc(rn): {(index - col) / SB_COLS}
+    at(row): rows rn
+    getf(cells): row "cells"
+    len(n): cells
+    if(_): {n = 0} [
+        set(i): 0
+        while(_): {i < SB_COLS} [
+            new(c): "SbCell" "" null 0 0
+            push(_): cells c
+            set(i): {i + 1}
+        ]
+    ]
+    at(r): cells col
+]
+
+sb_set_index(r): index text [
+    # a cell of another sheet (undo, redo): its own used area grows
+    if(_): {index >= SB_CELLS} [
+        str_trunc(sheet): {index / SB_CELLS}
+        set(sheet): {sheet - 1}
+        set(cur): sb_sheet?
+        sbsheetcount(ns):
+        if(_): {sheet < 0 || sheet >= ns} [
+            set(r): 0
+            return(r): r
+        ]
+        if(_): {sheet = cur} [ set(index): {index % SB_CELLS} ]
+        else(_): [
+            sb_cell_for_write(c): index
+            setf(_): c "text" text
+            set(gen): sb_gen?
+            set(sb_gen): {gen + 1}!
+            set(local): {index % SB_CELLS}
+            set(col): {local % SB_COLS}
+            str_trunc(row): {(local - col) / SB_COLS}
+            set(v): sb_sheets?
+            at(sh): v sheet
+            getf(mr): sh "maxrow"
+            getf(mc): sh "maxcol"
+            if(_): {text != "" && row > mr} [ setf(_): sh "maxrow" row ]
+            if(_): {text != "" && col > mc} [ setf(_): sh "maxcol" col ]
+            set(r): 0
+            return(r): r
+        ]
+    ]
+    sb_cell_for_write(c): index
+    setf(_): c "text" text
+    set(gen): sb_gen?
+    set(sb_gen): {gen + 1}!
+    if(_): {text != ""} [
+        set(col): {index % SB_COLS}
+        str_trunc(row): {(index - col) / SB_COLS}
+        set(mr): sb_maxrow?
+        set(mc): sb_maxcol?
+        if(_): {row > mr} [ set(sb_maxrow): row! ]
+        if(_): {col > mc} [ set(sb_maxcol): col! ]
+    ]
+    set(r): 0
+]
+
+# The value of a cell, computed once per change of the sheet.
+sb_value(r): index [
+    sb_cell(c): index
+    getf(g): c "gen"
+    set(gen): sb_gen?
+    if(_): {g = gen} [ getf(r): c "value" ]
+    elif(_): {g = 0 - gen} [ sb_err(r): "#CYCLE!" ]
+    else(_): [
+        setf(_): c "gen" {0 - gen}
+        getf(text): c "text"
+        # a cell of another sheet: its formula's own references (A1, B2:B3)
+        # are on that sheet, not on the one shown
+        set(outer): sb_evsheet?
+        if(_): {index >= SB_CELLS} [
+            str_trunc(k): {index / SB_CELLS}
+            set(sb_evsheet): k!
+        ]
+        sb_compute(r): text
+        set(sb_evsheet): outer!
+        setf(_): c "value" r
+        setf(_): c "gen" gen
+    ]
+]
+
+sb_compute(r): text [
+    set(r): null
+    len(n): text
+    if(_): {n > 0} [
+        byte(b): text 0
+        if(_): {b = 61 && n > 1} [
+            slice(f): text 1 {n - 1}
+            sb_formula(r): f
+        ]
+        else(_): [
+            str_trim(s): text
+            set(num): null
+            if(_): {s != ""} [ str_to_number(num): s ]
+            typeof(t): num
+            if(_): {t = "null"} [ set(r): text ]
+            else(_): [ set(r): num ]
+        ]
+    ]
+]
+
+sbset(r): name text [
+    sb_ref(i): name
+    if(_): {i < 0} [ fail(_): "sbset: not a cell name" ]
+    sb_set_index(r): i text
+]
+
+sbget(r): name [
+    sb_ref(i): name
+    sb_cell(c): i
+    getf(r): c "text"
+]
+
+sbshow(r): name [
+    sb_ref(i): name
+    sb_value(v): i
+    sb_show_value(r): v
+]
+
+# --- formulas ---------------------------------------------------------------
+# Tokens are [kind text value]: kind "num", "str", "ref" (value: the cell
+# index), "name", "op" or "bad". References may also be written the
+# OpenFormula way, "[.A1]" and "[.A1:.B2]", as .fods files store them.
+
+sb_is_letter(r): b [
+    set(r): {(b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b = 95 || b = 36}
+]
+
+sb_is_digit(r): b [
+    set(r): {b >= 48 && b <= 57}
+]
+
+sb_push_tok(r): toks kind text value [
+    vec(t): ""
+    push(_): t kind
+    push(_): t text
+    push(_): t value
+    push(_): toks t
+    set(r): 0
+]
+
+# One side of an OpenFormula reference: "$Sheet1.$A$1" -> "A1".
+sb_of_ref(r): s [
+    len(n): s
+    set(i): n
+    set(go): {i > 0}
+    while(_): go [
+        byte(b): s {i - 1}
+        if(_): {b = 46} [ set(go): false ]
+        else(_): [
+            set(i): {i - 1}
+            set(go): {i > 0}
+        ]
+    ]
+    slice(r): s i {n - i}
+]
+
+# One side of an OpenFormula reference -> [text index]: ".A1" is this
+# sheet's A1, "$Sheet2.$A$1" (or "'My data'.A1") another sheet's.
+sb_of_side(r): s [
+    sbs_split(p): s
+    at(sheet): p 0
+    at(cell): p 1
+    sbs_unquote(sheet): sheet
+    # LibreOffice writes [$Sheet1.A1] for Sheet1's own cells: plain A1
+    if(_): {sheet != ""} [
+        sbsheetindex(si): sheet
+        set(cur): sb_sheet?
+        if(_): {si = cur} [ set(sheet): "" ]
+    ]
+    if(_): {sheet = ""} [
+        str_replace(cell): cell "$" ""
+        sb_ref(ci): cell
+        sb_upper(cu): cell
+        vec(r): ""
+        push(_): r cu
+        push(_): r ci
+    ]
+    else(_): [
+        str_replace(cell): cell "$" ""
+        sbs_ref(r): sheet cell
+    ]
+]
+
+sb_tokens(r): s [
+    vec(r): ""
+    len(n): s
+    set(i): 0
+    while(_): {i < n} [
+        byte(b): s i
+        set(b2): 0
+        if(_): {i + 1 < n} [ byte(b2): s {i + 1} ]
+        sb_is_digit(dg): b
+        sb_is_digit(dg2): b2
+        sb_is_letter(lt): b
+        if(_): {b = 32 || b = 9 || b = 10 || b = 13} [ set(i): {i + 1} ]
+        elif(_): {dg || (b = 46 && dg2)} [
+            set(j): i
+            set(go): true
+            set(seen_e): false
+            while(_): go [
+                set(j): {j + 1}
+                set(go): false
+                if(_): {j < n} [
+                    byte(c): s j
+                    sb_is_digit(cd): c
+                    if(_): {cd || c = 46} [ set(go): true ]
+                    elif(_): {(c = 69 || c = 101) && seen_e = false && j + 1 < n} [
+                        byte(c2): s {j + 1}
+                        sb_is_digit(cd2): c2
+                        set(sign): {c2 = 43 || c2 = 45}
+                        if(_): {sign && j + 2 < n} [
+                            byte(c3): s {j + 2}
+                            sb_is_digit(cd2): c3
+                            if(_): cd2 [ set(j): {j + 1} ]
+                        ]
+                        if(_): cd2 [
+                            set(go): true
+                            set(seen_e): true
+                        ]
+                    ]
+                ]
+            ]
+            slice(text): s i {j - i}
+            str_to_number(v): text
+            typeof(t): v
+            if(_): {t = "null"} [ sb_push_tok(_): r "bad" text null ]
+            else(_): [ sb_push_tok(_): r "num" text v ]
+            set(i): j
+        ]
+        elif(_): {b = 34} [
+            set(text): ""
+            set(j): {i + 1}
+            set(go): {j < n}
+            while(_): go [
+                byte(c): s j
+                if(_): {c = 34} [
+                    set(c2): 0
+                    if(_): {j + 1 < n} [ byte(c2): s {j + 1} ]
+                    if(_): {c2 = 34} [
+                        concat(text): text "\""
+                        set(j): {j + 2}
+                    ]
+                    else(_): [
+                        set(j): {j + 1}
+                        set(go): false
+                    ]
+                ]
+                else(_): [
+                    chr(ch): c
+                    concat(text): text ch
+                    set(j): {j + 1}
+                ]
+                if(_): {j >= n} [ set(go): false ]
+            ]
+            sb_push_tok(_): r "str" text text
+            set(i): j
+        ]
+        elif(_): {b = 39} [
+            # 'sheet name'.A1 (or !A1); '' is a quote in the name
+            set(j): {i + 1}
+            set(go): {j < n}
+            while(_): go [
+                byte(c): s j
+                set(two): false
+                if(_): {c = 39 && j + 1 < n} [
+                    byte(c2): s {j + 1}
+                    set(two): {c2 = 39}
+                ]
+                if(_): two [ set(j): {j + 2} ]
+                elif(_): {c = 39} [ set(go): false ]
+                else(_): [ set(j): {j + 1} ]
+                if(_): {j >= n} [ set(go): false ]
+            ]
+            slice(sheet): s i {j - i + 1}
+            set(k): {j + 2}
+            set(e): k
+            set(go): {e < n}
+            while(_): go [
+                byte(c): s e
+                sb_is_letter(cl): c
+                sb_is_digit(cd): c
+                if(_): {cl || cd} [ set(e): {e + 1} ] else(_): [ set(go): false ]
+                if(_): {e >= n} [ set(go): false ]
+            ]
+            set(cell): ""
+            if(_): {e > k} [ slice(cell): s k {e - k} ]
+            sbs_ref(tk): sheet cell
+            at(tt): tk 0
+            at(ti): tk 1
+            sb_push_tok(_): r "ref" tt ti
+            set(i): e
+        ]
+        elif(_): {b = 91} [
+            str_find(close): s "]" i
+            if(_): {close < 0} [ set(close): n ]
+            slice(inner): s {i + 1} {close - i - 1}
+            str_find(colon): inner ":" 0
+            if(_): {colon < 0} [
+                sb_of_side(t1): inner
+                at(a): t1 0
+                at(ia): t1 1
+                sb_push_tok(_): r "ref" a ia
+            ]
+            else(_): [
+                len(il): inner
+                slice(left): inner 0 colon
+                slice(right): inner {colon + 1} {il - colon - 1}
+                sb_of_side(t1): left
+                sb_of_side(t2): right
+                at(a): t1 0
+                at(ia): t1 1
+                at(z): t2 0
+                at(iz): t2 1
+                sb_push_tok(_): r "ref" a ia
+                sb_push_tok(_): r "op" ":" null
+                sb_push_tok(_): r "ref" z iz
+            ]
+            set(i): {close + 1}
+        ]
+        elif(_): lt [
+            set(j): i
+            set(go): true
+            while(_): go [
+                set(j): {j + 1}
+                set(go): false
+                if(_): {j < n} [
+                    byte(c): s j
+                    sb_is_letter(cl): c
+                    sb_is_digit(cd): c
+                    set(go): {cl || cd || c = 46 || c = 33}
+                ]
+            ]
+            slice(word): s i {j - i}
+            set(written): word
+            sb_upper(word): word
+            set(k): j
+            set(go): {k < n}
+            set(next): 0
+            while(_): go [
+                byte(next): s k
+                if(_): {next = 32} [
+                    set(k): {k + 1}
+                    set(go): {k < n}
+                ]
+                else(_): [ set(go): false ]
+            ]
+            sb_ref(idx): word
+            sbs_split(sp): written
+            at(sheet): sp 0
+            if(_): {next = 40 && k < n} [ sb_push_tok(_): r "name" word null ]
+            elif(_): {idx != 0 - 1} [ sb_push_tok(_): r "ref" word idx ]
+            elif(_): {sheet != ""} [
+                at(cell): sp 1
+                sbs_ref(tk): sheet cell
+                at(tt): tk 0
+                at(ti): tk 1
+                sb_push_tok(_): r "ref" tt ti
+            ]
+            else(_): [ sb_push_tok(_): r "name" word null ]
+            set(i): j
+        ]
+        else(_): [
+            chr(op): b
+            set(two): ""
+            if(_): {b2 != 0} [
+                chr(c2s): b2
+                concat(two): op c2s
+            ]
+            if(_): {two = "<=" || two = ">=" || two = "<>"} [
+                set(op): two
+                set(i): {i + 1}
+            ]
+            set(known): "+-*/^&=<>%:,;()"
+            str_find(at): known op 0
+            len(ol): op
+            if(_): {at >= 0 || ol = 2} [ sb_push_tok(_): r "op" op null ]
+            else(_): [ sb_push_tok(_): r "bad" op null ]
+            set(i): {i + 1}
+        ]
+    ]
+]
+
+# Formula text from tokens; of: true writes OpenFormula ("[.A1]", ";").
+sb_emit(r): toks of [
+    set(r): ""
+    len(n): toks
+    set(i): 0
+    while(_): {i < n} [
+        at(t): toks i
+        at(kind): t 0
+        at(text): t 1
+        set(piece): text
+        if(_): {kind = "str"} [
+            set(piece): "\""
+            len(tl): text
+            set(j): 0
+            while(_): {j < tl} [
+                byte(c): text j
+                chr(ch): c
+                concat(piece): piece ch
+                if(_): {c = 34} [ concat(piece): piece "\"" ]
+                set(j): {j + 1}
+            ]
+            concat(piece): piece "\""
+        ]
+        elif(_): {kind = "ref" && of} [
+            sbs_of_piece(op): text
+            concat(piece): "[" op
+            set(range): false
+            if(_): {i + 2 < n} [
+                at(t1): toks {i + 1}
+                at(t2): toks {i + 2}
+                at(k1): t1 1
+                at(k2): t2 0
+                set(range): {k1 = ":" && k2 = "ref"}
+                if(_): range [
+                    at(z): t2 1
+                    sbs_of_piece(oz): z
+                    concat(piece): piece ":" oz
+                    set(i): {i + 2}
+                ]
+            ]
+            concat(piece): piece "]"
+        ]
+        elif(_): {kind = "op" && of && text = ","} [ set(piece): ";" ]
+        elif(_): {kind = "op" && of = false && text = ";"} [ set(piece): "," ]
+        concat(r): r piece
+        set(i): {i + 1}
+    ]
+]
+
+sb_peek(r): p [
+    set(r): null
+    getf(toks): p "toks"
+    getf(pos): p "pos"
+    len(n): toks
+    if(_): {pos < n} [ at(r): toks pos ]
+]
+
+# true (and the token consumed) when the next token is the operator op.
+sb_accept(r): p op [
+    sb_peek(t): p
+    typeof(ty): t
+    set(r): false
+    if(_): {ty = "vector"} [
+        at(kind): t 0
+        at(text): t 1
+        if(_): {kind = "op"} [
+            if(_): {text = op} [
+                set(r): true
+                getf(pos): p "pos"
+                setf(_): p "pos" {pos + 1}
+            ]
+        ]
+    ]
+]
+
+# The operator text of the next token, or "".
+sb_peek_op(r): p [
+    sb_peek(t): p
+    typeof(ty): t
+    set(r): ""
+    if(_): {ty = "vector"} [
+        at(kind): t 0
+        if(_): {kind = "op"} [ at(r): t 1 ]
+    ]
+]
+
+sb_formula(r): text [
+    sb_tokens(toks): text
+    # evaluating a cell of sheet k - 1 (k > 0): its plain references are
+    # that sheet's cells
+    set(k): sb_evsheet?
+    if(_): {k > 0} [
+        len(nt): toks
+        set(i): 0
+        while(_): {i < nt} [
+            at(tk): toks i
+            at(kind): tk 0
+            at(v): tk 2
+            if(_): {kind = "ref"} [
+                if(_): {v >= 0 && v < SB_CELLS} [ set(tk): 2 {v + k * SB_CELLS} ]
+            ]
+            set(i): {i + 1}
+        ]
+    ]
+    new(p): "SbParse" toks 0
+    sb_expr(r): p
+    getf(pos): p "pos"
+    len(n): toks
+    sb_is_err(e): r
+    if(_): {pos < n && e = false} [ sb_err(r): "#ERROR!" ]
+    typeof(t): r
+    if(_): {t = "vector"} [ sb_err(r): "#VALUE!" ]
+]
+
+sb_expr(r): p [
+    sb_concat_expr(r): p
+    sb_peek_op(op): p
+    if(_): {op = "=" || op = "<>" || op = "<" || op = ">" || op = "<=" || op = ">="} [
+        sb_accept(_): p op
+        sb_concat_expr(b): p
+        sb_compare_op(r): r b op
+    ]
+]
+
+sb_concat_expr(r): p [
+    sb_add_expr(r): p
+    sb_accept(more): p "&"
+    while(_): more [
+        sb_add_expr(b): p
+        sb_is_err(ea): r
+        sb_is_err(eb): b
+        if(_): eb [ set(r): b ]
+        if(_): {ea = false && eb = false} [
+            sb_text_of(x): r
+            sb_text_of(y): b
+            concat(r): x y
+        ]
+        sb_accept(more): p "&"
+    ]
+]
+
+sb_add_expr(r): p [
+    sb_mul_expr(r): p
+    sb_peek_op(op): p
+    while(_): {op = "+" || op = "-"} [
+        sb_accept(_): p op
+        sb_mul_expr(b): p
+        sb_arith(r): r b op
+        sb_peek_op(op): p
+    ]
+]
+
+sb_mul_expr(r): p [
+    sb_pow_expr(r): p
+    sb_peek_op(op): p
+    while(_): {op = "*" || op = "/"} [
+        sb_accept(_): p op
+        sb_pow_expr(b): p
+        sb_arith(r): r b op
+        sb_peek_op(op): p
+    ]
+]
+
+sb_pow_expr(r): p [
+    sb_unary(r): p
+    sb_accept(more): p "^"
+    while(_): more [
+        sb_unary(b): p
+        sb_arith(r): r b "^"
+        sb_accept(more): p "^"
+    ]
+]
+
+sb_unary(r): p [
+    sb_peek_op(op): p
+    if(_): {op = "-"} [
+        sb_accept(_): p "-"
+        sb_unary(v): p
+        sb_arith(r): 0 v "-"
+    ]
+    elif(_): {op = "+"} [
+        sb_accept(_): p "+"
+        sb_unary(v): p
+        sb_num(r): v
+    ]
+    else(_): [
+        sb_primary(r): p
+        sb_accept(pct): p "%"
+        while(_): pct [
+            sb_arith(r): r 100 "/"
+            sb_accept(pct): p "%"
+        ]
+    ]
+]
+
+sb_primary(r): p [
+    sb_err(r): "#ERROR!"
+    sb_peek(t): p
+    typeof(ty): t
+    if(_): {ty != "vector"} [ return(_): r ]
+    getf(pos): p "pos"
+    setf(_): p "pos" {pos + 1}
+    at(kind): t 0
+    at(text): t 1
+    at(value): t 2
+    if(_): {kind = "num" || kind = "str"} [ set(r): value ]
+    elif(_): {kind = "ref"} [
+        set(r): null
+        sb_accept(range): p ":"
+        if(_): range [
+            sb_peek(t2): p
+            typeof(ty2): t2
+            sb_err(r): "#ERROR!"
+            if(_): {ty2 = "vector"} [
+                at(k2): t2 0
+                if(_): {k2 = "ref"} [
+                    getf(pos): p "pos"
+                    setf(_): p "pos" {pos + 1}
+                    at(v2): t2 2
+                    sb_range(r): value v2
+                ]
+            ]
+        ]
+        elif(_): {value < 0} [ sb_err(r): "#REF!" ]
+        else(_): [ sb_value(r): value ]
+    ]
+    elif(_): {kind = "name"} [
+        sb_accept(call): p "("
+        if(_): call [
+            vec(args): ""
+            sb_accept(empty): p ")"
+            set(ok): true
+            if(_): {empty = false} [
+                set(go): true
+                while(_): go [
+                    sb_expr(a): p
+                    push(_): args a
+                    sb_accept(comma): p ","
+                    sb_accept(semi): p ";"
+                    set(go): {comma || semi}
+                ]
+                sb_accept(ok): p ")"
+            ]
+            if(_): ok [ sb_call(r): text args ]
+        ]
+        elif(_): {text = "TRUE"} [ set(r): true ]
+        elif(_): {text = "FALSE"} [ set(r): false ]
+        else(_): [ sbm_name(r): text ]
+    ]
+    elif(_): {kind = "op" && text = "("} [
+        sb_expr(r): p
+        sb_accept(ok): p ")"
+        if(_): {ok = false} [ sb_err(r): "#ERROR!" ]
+    ]
+]
+
+# A range as [row1 col1 row2 col2], corners in order; #REF! outside.
+sb_range(r): a b [
+    if(_): {a < 0 || b < 0} [
+        sb_err(r): "#REF!"
+        return(_): r
+    ]
+    if(_): {a >= SB_CELLS && b < SB_CELLS} [
+        str_trunc(k): {a / SB_CELLS}
+        set(b): {b + k * SB_CELLS}
+    ]
+    if(_): {b >= SB_CELLS && a < SB_CELLS} [
+        str_trunc(k): {b / SB_CELLS}
+        set(a): {a + k * SB_CELLS}
+    ]
+    set(ca): {a % SB_COLS}
+    set(cb): {b % SB_COLS}
+    str_trunc(ra): {(a - ca) / SB_COLS}
+    str_trunc(rb): {(b - cb) / SB_COLS}
+    vec(r): ""
+    if(_): {ra < rb} [ push(_): r ra ] else(_): [ push(_): r rb ]
+    if(_): {ca < cb} [ push(_): r ca ] else(_): [ push(_): r cb ]
+    if(_): {ra < rb} [ push(_): r rb ] else(_): [ push(_): r ra ]
+    if(_): {ca < cb} [ push(_): r cb ] else(_): [ push(_): r ca ]
+]
+
+sb_arith(r): a b op [
+    sb_num(x): a
+    sb_num(y): b
+    sb_is_err(ex): x
+    sb_is_err(ey): y
+    if(_): ex [ set(r): x ]
+    elif(_): ey [ set(r): y ]
+    elif(_): {op = "+"} [ set(r): {x + y} ]
+    elif(_): {op = "-"} [ set(r): {x - y} ]
+    elif(_): {op = "*"} [ sb_mul(r): x y ]
+    elif(_): {op = "/"} [
+        if(_): {y = 0} [ sb_err(r): "#DIV/0!" ]
+        else(_): [
+            set(r): {x / y}
+            typeof(tx): x
+            typeof(tyy): y
+            if(_): {tx = "integer" && tyy = "integer"} [
+                if(_): {(x % y) = 0} [ str_trunc(r): r ]
+            ]
+        ]
+    ]
+    else(_): [ sb_pow(r): x y ]
+]
+
+# a * b, as reals when the integer product could overflow.
+sb_mul(r): a b [
+    typeof(ta): a
+    typeof(tb): b
+    set(big): false
+    if(_): {ta = "integer" && tb = "integer"} [
+        set(big): {a > 3037000499 || a < 0 - 3037000499 || b > 3037000499 || b < 0 - 3037000499}
+    ]
+    if(_): big [ set(r): {a * 1.0 * b} ] else(_): [ set(r): {a * b} ]
+]
+
+sb_pow(r): x y [
+    str_trunc(yi): y
+    set(whole): {yi = y}
+    if(_): {whole && yi >= 0 - 1024 && yi <= 1024} [
+        set(n): yi
+        if(_): {n < 0} [ set(n): {0 - n} ]
+        set(r): 1
+        set(base): x
+        while(_): {n > 0} [
+            if(_): {(n % 2) = 1} [ sb_mul(r): r base ]
+            sb_mul(base): base base
+            str_trunc(n): {n / 2}
+        ]
+        if(_): {yi < 0} [
+            if(_): {r = 0} [ sb_err(r): "#DIV/0!" ]
+            else(_): [ set(r): {1.0 / r} ]
+        ]
+    ]
+    elif(_): {x > 0} [ pow(r): x y ]
+    elif(_): {x = 0 && y > 0} [ set(r): 0 ]
+    else(_): [ sb_err(r): "#NUM!" ]
+]
+
+sb_compare_op(r): a b op [
+    sb_is_err(ea): a
+    sb_is_err(eb): b
+    if(_): ea [
+        set(r): a
+        return(_): r
+    ]
+    if(_): eb [
+        set(r): b
+        return(_): r
+    ]
+    typeof(ta): a
+    typeof(tb): b
+    if(_): {ta = "boolean"} [ sb_num(a): a ]
+    if(_): {tb = "boolean"} [ sb_num(b): b ]
+    sb_is_number(na): a
+    sb_is_number(nb): b
+    if(_): {ta = "null"} [
+        if(_): {tb = "string"} [ set(a): "" ] else(_): [ set(a): 0 ]
+        sb_is_number(na): a
+    ]
+    if(_): {tb = "null"} [
+        if(_): {ta = "string"} [ set(b): "" ] else(_): [ set(b): 0 ]
+        sb_is_number(nb): b
+    ]
+    set(c): 0
+    if(_): {na && nb} [
+        if(_): {a < b} [ sb_minus_one(c): ]
+        elif(_): {a > b} [ set(c): 1 ]
+    ]
+    elif(_): na [ sb_minus_one(c): ]
+    elif(_): nb [ set(c): 1 ]
+    else(_): [ sb_compare_text(c): a b ]
+    if(_): {op = "="} [ set(r): {c = 0} ]
+    elif(_): {op = "<>"} [ set(r): {c != 0} ]
+    elif(_): {op = "<"} [ set(r): {c < 0} ]
+    elif(_): {op = ">"} [ set(r): {c > 0} ]
+    elif(_): {op = "<="} [ set(r): {c <= 0} ]
+    else(_): [ set(r): {c >= 0} ]
+]
+
+# The numbers of a function's arguments, ranges expanded (text and empty
+# cells in ranges are skipped), or the first error.
+sb_collect(r): args [
+    vec(r): ""
+    len(n): args
+    set(i): 0
+    while(_): {i < n} [
+        at(a): args i
+        typeof(t): a
+        if(_): {t = "vector"} [
+            at(r1): a 0
+            at(c1): a 1
+            at(r2): a 2
+            at(c2): a 3
+            set(row): r1
+            while(_): {row <= r2} [
+                set(col): c1
+                while(_): {col <= c2} [
+                    sb_value(v): {row * SB_COLS + col}
+                    sb_is_err(e): v
+                    if(_): e [ return(_): v ]
+                    sb_is_number(isn): v
+                    if(_): isn [ push(_): r v ]
+                    set(col): {col + 1}
+                ]
+                set(row): {row + 1}
+            ]
+        ]
+        elif(_): {t != "null"} [
+            sb_num(v): a
+            sb_is_err(e): v
+            if(_): e [ return(_): v ]
+            push(_): r v
+        ]
+        set(i): {i + 1}
+    ]
+]
+
+sb_round(r): x digits [
+    set(m): 1
+    set(k): 0
+    while(_): {k < digits} [
+        set(m): {m * 10}
+        set(k): {k + 1}
+    ]
+    set(ax): x
+    if(_): {x < 0} [ set(ax): {0 - x} ]
+    if(_): {ax * m >= 1000000000000000.0} [
+        set(r): x
+        return(_): r
+    ]
+    # the tiny relative nudge rounds 2.345 (2.34499.. as a double) up,
+    # as spreadsheets do
+    str_trunc(q): {ax * m * 1.000000000001 + 0.5}
+    if(_): {digits = 0} [ set(r): q ]
+    else(_): [ set(r): {q / m} ]
+    if(_): {x < 0} [ set(r): {0 - r} ]
+]
+
+sb_call(r): name args [
+    sbm_call(_sbc_more): name args
+    at(_sbc_done): _sbc_more 0
+    if(_): _sbc_done [
+        at(r): _sbc_more 1
+        return(r): r
+    ]
+    len(n): args
+    sb_err(r): "#NAME?"
+    set(agg): {name = "SUM" || name = "AVERAGE" || name = "MIN" || name = "MAX" || name = "COUNT"}
+    if(_): agg [
+        sb_collect(v): args
+        sb_is_err(e): v
+        if(_): e [
+            set(r): v
+            return(_): r
+        ]
+        len(k): v
+        set(sum): 0
+        set(i): 0
+        while(_): {i < k} [
+            at(x): v i
+            set(sum): {sum + x}
+            set(i): {i + 1}
+        ]
+        if(_): {name = "SUM"} [ set(r): sum ]
+        elif(_): {name = "COUNT"} [ set(r): k ]
+        elif(_): {k = 0} [
+            if(_): {name = "AVERAGE"} [ sb_err(r): "#DIV/0!" ] else(_): [ set(r): 0 ]
+        ]
+        elif(_): {name = "AVERAGE"} [ sb_arith(r): sum k "/" ]
+        else(_): [
+            at(r): v 0
+            set(i): 1
+            while(_): {i < k} [
+                at(x): v i
+                if(_): {name = "MIN" && x < r} [ set(r): x ]
+                if(_): {name = "MAX" && x > r} [ set(r): x ]
+                set(i): {i + 1}
+            ]
+        ]
+        return(_): r
+    ]
+    if(_): {name = "PI"} [
+        set(r): M_PI
+        return(_): r
+    ]
+    if(_): {name = "IF"} [
+        sb_err(r): "#VALUE!"
+        if(_): {n >= 2} [
+            at(c): args 0
+            sb_num(c): c
+            sb_is_err(e): c
+            if(_): e [ set(r): c ]
+            elif(_): {c != 0} [ at(r): args 1 ]
+            elif(_): {n >= 3} [ at(r): args 2 ]
+            else(_): [ set(r): false ]
+        ]
+        return(_): r
+    ]
+    if(_): {name = "AND" || name = "OR"} [
+        sb_collect(v): args
+        sb_is_err(e): v
+        set(r): v
+        if(_): {e = false} [
+            len(k): v
+            set(r): {name = "AND"}
+            set(i): 0
+            while(_): {i < k} [
+                at(x): v i
+                if(_): {name = "AND" && x = 0} [ set(r): false ]
+                if(_): {name = "OR" && x != 0} [ set(r): true ]
+                set(i): {i + 1}
+            ]
+        ]
+        return(_): r
+    ]
+    if(_): {name = "LEN" || name = "UPPER" || name = "LOWER"} [
+        sb_err(r): "#VALUE!"
+        if(_): {n = 1} [
+            at(a): args 0
+            sb_is_err(e): a
+            typeof(ta): a
+            if(_): e [ set(r): a ]
+            elif(_): {ta != "vector"} [
+                sb_text_of(s): a
+                if(_): {name = "LEN"} [ utf8_count(r): s ]
+                elif(_): {name = "UPPER"} [ sb_upper(r): s ]
+                else(_): [ str_lower(r): s ]
+            ]
+        ]
+        return(_): r
+    ]
+    # numeric functions of one or two numbers
+    set(one): {name = "ABS" || name = "INT" || name = "SQRT" || name = "NOT"}
+    set(two): {name = "MOD" || name = "POWER" || name = "ROUND"}
+    if(_): {one = false && two = false} [ return(_): r ]
+    sb_err(r): "#VALUE!"
+    if(_): {(one && n != 1) || (two && (n < 1 || n > 2)) || (two && name != "ROUND" && n != 2)} [ return(_): r ]
+    at(a): args 0
+    sb_num(x): a
+    set(y): 0
+    if(_): {n = 2} [
+        at(b): args 1
+        sb_num(y): b
+    ]
+    sb_is_err(ex): x
+    sb_is_err(ey): y
+    if(_): ex [ set(r): x ]
+    elif(_): ey [ set(r): y ]
+    elif(_): {name = "ABS"} [
+        set(r): x
+        if(_): {x < 0} [ set(r): {0 - x} ]
+    ]
+    elif(_): {name = "INT"} [ floor(r): x ]
+    elif(_): {name = "NOT"} [ set(r): {x = 0} ]
+    elif(_): {name = "SQRT"} [
+        if(_): {x < 0} [ sb_err(r): "#NUM!" ]
+        elif(_): {x = 0} [ set(r): 0 ]
+        else(_): [
+            sqrt(r): x
+            str_trunc(ri): r
+            if(_): {ri * ri = x} [ set(r): ri ]
+        ]
+    ]
+    elif(_): {name = "POWER"} [ sb_pow(r): x y ]
+    elif(_): {name = "MOD"} [
+        if(_): {y = 0} [ sb_err(r): "#DIV/0!" ]
+        else(_): [
+            typeof(tx): x
+            typeof(tyy): y
+            if(_): {tx = "integer" && tyy = "integer"} [
+                set(r): {x % y}
+                if(_): {r != 0 && (r < 0) != (y < 0)} [ set(r): {r + y} ]
+            ]
+            else(_): [
+                floor(f): {x / y}
+                set(r): {x - y * f}
+            ]
+        ]
+    ]
+    else(_): [
+        str_trunc(d): y
+        if(_): {d < 0} [ set(d): 0 ]
+        if(_): {d > 12} [ set(d): 12 ]
+        sb_round(r): x d
+    ]
+]
+
+# --- OpenDocument XML -------------------------------------------------------
+
+sb_xml_escape(r): s [
+    set(r): ""
+    len(n): s
+    set(i): 0
+    set(from): 0
+    while(_): {i < n} [
+        byte(b): s i
+        set(rep): ""
+        if(_): {b = 38} [ set(rep): "&amp;" ]
+        elif(_): {b = 60} [ set(rep): "&lt;" ]
+        elif(_): {b = 62} [ set(rep): "&gt;" ]
+        elif(_): {b = 34} [ set(rep): "&quot;" ]
+        elif(_): {b < 32 && b != 9 && b != 10} [ set(rep): " " ]
+        if(_): {rep != ""} [
+            slice(run): s from {i - from}
+            concat(r): r run rep
+            set(from): {i + 1}
+        ]
+        set(i): {i + 1}
+    ]
+    slice(run): s from {n - from}
+    concat(r): r run
+]
+
+# Paragraph text as ODF content: runs of spaces as <text:s/>, tabs as
+# <text:tab/>.
+sb_odf_text(r): s [
+    set(r): ""
+    len(n): s
+    set(i): 0
+    set(from): 0
+    while(_): {i < n} [
+        byte(b): s i
+        if(_): {b = 32 || b = 9} [
+            slice(run): s from {i - from}
+            sb_xml_escape(run): run
+            concat(r): r run
+            if(_): {b = 9} [
+                concat(r): r "<text:tab/>"
+                set(i): {i + 1}
+            ]
+            else(_): [
+                set(j): i
+                set(go): true
+                while(_): go [
+                    set(j): {j + 1}
+                    set(go): false
+                    if(_): {j < n} [
+                        byte(c): s j
+                        set(go): {c = 32}
+                    ]
+                ]
+                set(k): {j - i}
+                if(_): {i > 0} [
+                    concat(r): r " "
+                    set(k): {k - 1}
+                ]
+                if(_): {k = 1} [ concat(r): r "<text:s/>" ]
+                elif(_): {k > 1} [
+                    str_from_int(ks): k
+                    concat(r): r "<text:s text:c=\"" ks "\"/>"
+                ]
+                set(i): j
+            ]
+            set(from): i
+        ]
+        else(_): [ set(i): {i + 1} ]
+    ]
+    slice(run): s from {n - from}
+    sb_xml_escape(run): run
+    concat(r): r run
+]
+
+sb_xml_unescape(r): s [
+    str_find(amp): s "&" 0
+    if(_): {amp < 0} [
+        set(r): s
+        return(_): r
+    ]
+    set(r): ""
+    len(n): s
+    set(from): 0
+    while(_): {amp >= 0} [
+        slice(run): s from {amp - from}
+        concat(r): r run
+        str_find(semi): s ";" amp
+        if(_): {semi < 0 || semi - amp > 10} [
+            concat(r): r "&"
+            set(from): {amp + 1}
+        ]
+        else(_): [
+            slice(name): s {amp + 1} {semi - amp - 1}
+            set(rep): ""
+            if(_): {name = "amp"} [ set(rep): "&" ]
+            elif(_): {name = "lt"} [ set(rep): "<" ]
+            elif(_): {name = "gt"} [ set(rep): ">" ]
+            elif(_): {name = "quot"} [ set(rep): "\"" ]
+            elif(_): {name = "apos"} [ set(rep): "'" ]
+            else(_): [
+                sb_starts(num): name "#"
+                if(_): num [
+                    len(nl): name
+                    set(cp): 0
+                    set(j): 1
+                    set(hex): false
+                    if(_): {nl > 1} [
+                        byte(h): name 1
+                        if(_): {h = 120 || h = 88} [
+                            set(hex): true
+                            set(j): 2
+                        ]
+                    ]
+                    while(_): {j < nl} [
+                        byte(d): name j
+                        if(_): hex [
+                            set(v): 0
+                            if(_): {d >= 48 && d <= 57} [ set(v): {d - 48} ]
+                            if(_): {d >= 97 && d <= 102} [ set(v): {d - 87} ]
+                            if(_): {d >= 65 && d <= 70} [ set(v): {d - 55} ]
+                            set(cp): {cp * 16 + v}
+                        ]
+                        else(_): [ set(cp): {cp * 10 + d - 48} ]
+                        set(j): {j + 1}
+                    ]
+                    if(_): {cp > 0 && cp < 1114112} [ sb_utf8(rep): cp ]
+                ]
+            ]
+            concat(r): r rep
+            set(from): {semi + 1}
+        ]
+        str_find(amp): s "&" from
+    ]
+    slice(run): s from {n - from}
+    concat(r): r run
+]
+
+# The tag at s[i] = "<": [kind name attrs end]; kind is "open", "close",
+# "empty" or "other" (declarations, comments), end the index past ">".
+sb_xml_tag(r): s i [
+    len(n): s
+    set(j): {i + 1}
+    set(q): 0
+    set(go): {j < n}
+    while(_): go [
+        byte(b): s j
+        if(_): {q != 0} [
+            if(_): {b = q} [ set(q): 0 ]
+            set(j): {j + 1}
+        ]
+        elif(_): {b = 34 || b = 39} [
+            set(q): b
+            set(j): {j + 1}
+        ]
+        elif(_): {b = 62} [ set(go): false ]
+        else(_): [ set(j): {j + 1} ]
+        if(_): {j >= n} [ set(go): false ]
+    ]
+    slice(inner): s {i + 1} {j - i - 1}
+    len(m): inner
+    set(kind): "open"
+    set(name): ""
+    set(attrs): ""
+    if(_): {m > 0} [
+        byte(first): inner 0
+        byte(last): inner {m - 1}
+        if(_): {first = 47} [
+            set(kind): "close"
+            slice(name): inner 1 {m - 1}
+            str_trim(name): name
+        ]
+        elif(_): {first = 63 || first = 33} [ set(kind): "other" ]
+        else(_): [
+            if(_): {last = 47} [
+                set(kind): "empty"
+                slice(inner): inner 0 {m - 1}
+                set(m): {m - 1}
+            ]
+            set(k): 0
+            set(go): {k < m}
+            while(_): go [
+                byte(c): inner k
+                if(_): {c = 32 || c = 9 || c = 10 || c = 13} [ set(go): false ]
+                else(_): [
+                    set(k): {k + 1}
+                    set(go): {k < m}
+                ]
+            ]
+            slice(name): inner 0 k
+            slice(attrs): inner k {m - k}
+        ]
+    ]
+    vec(r): ""
+    push(_): r kind
+    push(_): r name
+    push(_): r attrs
+    push(_): r {j + 1}
+]
+
+# An attribute's value from a tag's attribute text, or null.
+sb_xml_attr(r): attrs name [
+    set(r): null
+    concat(key): name "=\""
+    len(kl): key
+    set(pos): 0
+    set(go): true
+    while(_): go [
+        str_find(pos): attrs key pos
+        set(go): false
+        if(_): {pos > 0} [
+            byte(before): attrs {pos - 1}
+            if(_): {before = 32 || before = 9 || before = 10 || before = 13} [
+                set(from): {pos + kl}
+                str_find(close): attrs "\"" from
+                if(_): {close >= 0} [
+                    slice(v): attrs from {close - from}
+                    sb_xml_unescape(r): v
+                ]
+            ]
+            else(_): [
+                set(pos): {pos + 1}
+                set(go): true
+            ]
+        ]
+    ]
+]
+
+sb_attr_int(r): attrs name default [
+    sb_xml_attr(v): attrs name
+    set(r): default
+    typeof(t): v
+    if(_): {t = "string"} [
+        str_to_number(x): v
+        typeof(tx): x
+        if(_): {tx = "integer"} [ set(r): x ]
+    ]
+]
+
+# The text of an XML text run, decoded.
+sb_xml_text(r): s from to [
+    slice(run): s from {to - from}
+    sb_xml_unescape(r): run
+]
+
+# Index of the next "<" at or after i, or n.
+sb_next_lt(r): s i n [
+    set(r): i
+    set(go): {r < n}
+    while(_): go [
+        byte(b): s r
+        if(_): {b = 60} [ set(go): false ]
+        else(_): [
+            set(r): {r + 1}
+            set(go): {r < n}
+        ]
+    ]
+]
+
+$define SB_ODF_HEAD "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" xmlns:of=\"urn:oasis:names:tc:opendocument:xmlns:of:1.2\" office:version=\"1.2\" "
+
+# --- sheet files ------------------------------------------------------------
+
+# A number as xsd:double text.
+sb_xml_number(r): x [
+    typeof(t): x
+    if(_): {t = "integer"} [ str_from_int(r): x ]
+    else(_): [
+        set(ax): x
+        if(_): {x < 0} [ set(ax): {0 - x} ]
+        if(_): {ax >= 1000000000000000.0 || (ax < 0.000001 && ax > 0)} [ sb_fmt(r): x ]
+        else(_): [ str_from_number(r): x 15 ]
+    ]
+]
+
+sb_fods_cell(r): index styles [
+    sb_cell(c): index
+    getf(text): c "text"
+    sb_value(v): index
+    typeof(t): v
+    sb_is_err(e): v
+    sb_show_value(shown): v
+    sb_odf_text(p): shown
+    set(r): "<table:table-cell"
+    getf(style): c "style"
+    sbf_odf_attr(attr): styles style
+    concat(r): r attr
+    if(_): {text = ""} [
+        concat(r): r "/>"
+        return(r): r
+    ]
+    byte(b0): text 0
+    if(_): {b0 = 61} [
+        len(tl): text
+        slice(f): text 1 {tl - 1}
+        sb_tokens(toks): f
+        sb_emit(of): toks true
+        sb_xml_escape(of): of
+        concat(r): r " table:formula=\"of:=" of "\""
+    ]
+    if(_): {(t = "integer" || t = "real") && e = false} [
+        sb_xml_number(xn): v
+        concat(r): r " office:value-type=\"float\" office:value=\"" xn "\""
+    ]
+    elif(_): {t = "boolean"} [
+        set(bv): "false"
+        if(_): v [ set(bv): "true" ]
+        concat(r): r " office:value-type=\"boolean\" office:boolean-value=\"" bv "\""
+    ]
+    else(_): [ concat(r): r " office:value-type=\"string\"" ]
+    concat(r): r "><text:p>" p "</text:p></table:table-cell>"
+]
+
+sb_repeat_attr(r): name count [
+    set(r): ""
+    if(_): {count > 1} [
+        str_from_int(cs): count
+        concat(r): " " name "=\"" cs "\""
+    ]
+]
+
+# The workbook as .fods text: each sheet a table:table, in order.
+sbsheetfods(r): [
+    btree(styles):
+    set(body): ""
+    sbs_save(_):
+    set(cur): sb_sheet?
+    sbsheetcount(n):
+    set(i): 0
+    while(_): {i < n} [
+        sbs_load(_): i
+        sbsheetname(name): i
+        sb_fods_table(t): name styles
+        concat(body): body t
+        set(i): {i + 1}
+    ]
+    sbs_load(_): cur
+    concat(r): SB_ODF_HEAD "office:mimetype=\"application/vnd.oasis.opendocument.spreadsheet\">\n"
+    btkeys(ids): styles
+    len(count): ids
+    if(_): {count > 0} [
+        concat(r): r "<office:automatic-styles>\n"
+        set(i): 0
+        while(_): {i < count} [
+            at(id): ids i
+            btget(xml): styles id
+            concat(r): r xml
+            add(i): i 1
+        ]
+        concat(r): r "</office:automatic-styles>\n"
+    ]
+    concat(r): r "<office:body>\n<office:spreadsheet>\n" body "</office:spreadsheet>\n</office:body>\n</office:document>\n"
+]
+
+# The current sheet as a table:table named name.
+sb_fods_table(r): name styles [
+    set(maxrow): sb_maxrow?
+    set(maxcol): sb_maxcol?
+    set(cells): {maxcol + 1}
+    if(_): {cells < 1} [ set(cells): 1 ]
+    str_from_int(cs): cells
+    sb_xml_escape(en): name
+    concat(r): "<table:table table:name=\"" en "\">\n<table:table-column table:number-columns-repeated=\"" cs "\"/>\n"
+    set(row): 0
+    set(blank_rows): 0
+    while(_): {row <= maxrow} [
+        set(line): ""
+        set(empty): 0
+        set(col): 0
+        set(used): false
+        while(_): {col <= maxcol} [
+            set(index): {row * SB_COLS + col}
+            sb_cell(c): index
+            getf(text): c "text"
+            getf(style): c "style"
+            if(_): {text = "" && style = 0} [ set(empty): {empty + 1} ]
+            else(_): [
+                if(_): {empty > 0} [
+                    sb_repeat_attr(ra): "table:number-columns-repeated" empty
+                    concat(line): line "<table:table-cell" ra "/>"
+                    set(empty): 0
+                ]
+                sb_fods_cell(cell): index styles
+                concat(line): line cell
+                set(used): true
+            ]
+            set(col): {col + 1}
+        ]
+        if(_): used [
+            if(_): {blank_rows > 0} [
+                sb_repeat_attr(ra): "table:number-rows-repeated" blank_rows
+                concat(r): r "<table:table-row" ra "><table:table-cell/></table:table-row>\n"
+                set(blank_rows): 0
+            ]
+            concat(r): r "<table:table-row>" line "</table:table-row>\n"
+        ]
+        else(_): [ set(blank_rows): {blank_rows + 1} ]
+        set(row): {row + 1}
+    ]
+    if(_): {maxrow < 0} [ concat(r): r "<table:table-row><table:table-cell/></table:table-row>\n" ]
+    concat(r): r "</table:table>\n"
+]
+
+sb_csv_field(r): s [
+    set(r): s
+    str_find(a): s "," 0
+    str_find(b): s "\"" 0
+    str_find(c): s "\n" 0
+    str_find(d): s ";" 0
+    if(_): {a >= 0 || b >= 0 || c >= 0 || d >= 0} [
+        set(r): "\""
+        len(n): s
+        set(i): 0
+        while(_): {i < n} [
+            byte(x): s i
+            chr(ch): x
+            concat(r): r ch
+            if(_): {x = 34} [ concat(r): r "\"" ]
+            set(i): {i + 1}
+        ]
+        concat(r): r "\""
+    ]
+]
+
+# The sheet's values as CSV (formulas are saved as their results).
+sbsheetcsv(r): [
+    set(r): ""
+    set(maxrow): sb_maxrow?
+    set(maxcol): sb_maxcol?
+    set(row): 0
+    while(_): {row <= maxrow} [
+        set(col): 0
+        set(line): ""
+        while(_): {col <= maxcol} [
+            sb_value(v): {row * SB_COLS + col}
+            sb_is_number(isn): v
+            if(_): isn [ sb_xml_number(s): v ] else(_): [ sb_show_value(s): v ]
+            sb_csv_field(s): s
+            if(_): {col > 0} [ concat(line): line "," ]
+            concat(line): line s
+            set(col): {col + 1}
+        ]
+        concat(r): r line "\n"
+        set(row): {row + 1}
+    ]
+]
+
+sb_load_csv(r): text [
+    set(r): ""
+    len(n): text
+    # comma, or semicolon when the first line has semicolons and no commas
+    str_find(nl): text "\n" 0
+    if(_): {nl < 0} [ set(nl): n ]
+    slice(first): text 0 nl
+    str_find(hc): first "," 0
+    str_find(hs): first ";" 0
+    set(sep): 44
+    if(_): {hc < 0 && hs >= 0} [ set(sep): 59 ]
+    set(row): 0
+    set(col): 0
+    set(i): 0
+    set(field): ""
+    set(quoted): false
+    set(dirty): false
+    while(_): {i < n} [
+        byte(b): text i
+        if(_): quoted [
+            if(_): {b = 34} [
+                set(b2): 0
+                if(_): {i + 1 < n} [ byte(b2): text {i + 1} ]
+                if(_): {b2 = 34} [
+                    concat(field): field "\""
+                    set(i): {i + 1}
+                ]
+                else(_): [ set(quoted): false ]
+            ]
+            else(_): [
+                chr(ch): b
+                concat(field): field ch
+            ]
+        ]
+        elif(_): {b = 34} [
+            set(quoted): true
+            set(dirty): true
+        ]
+        elif(_): {b = sep || b = 10} [
+            if(_): {row < SB_ROWS && col < SB_COLS && field != ""} [ sb_set_index(_): {row * SB_COLS + col} field ]
+            set(field): ""
+            set(dirty): false
+            set(col): {col + 1}
+            if(_): {b = 10} [
+                set(row): {row + 1}
+                set(col): 0
+            ]
+        ]
+        elif(_): {b != 13} [
+            chr(ch): b
+            concat(field): field ch
+            set(dirty): true
+        ]
+        set(i): {i + 1}
+    ]
+    if(_): {(dirty || field != "") && row < SB_ROWS && col < SB_COLS} [ sb_set_index(_): {row * SB_COLS + col} field ]
+]
+
+# the next "<table:table" (not -row, -cell, ...) from i, or -1
+sb_next_table(r): s i [
+    str_find(a): s "<table:table " i
+    str_find(b): s "<table:table>" i
+    set(r): a
+    if(_): {r < 0 || (b >= 0 && b < r)} [ set(r): b ]
+]
+
+sb_load_fods(r): s [
+    set(r): "no table in this file"
+    sb_next_table(start): s 0
+    if(_): {start < 0} [ return(_): r ]
+    set(r): ""
+    set(first): true
+    sbf_read_styles(styles): s start
+    while(_): {start >= 0} [
+        sb_xml_tag(tag): s start
+        at(attrs): tag 2
+        sb_xml_attr(name): attrs "table:name"
+        typeof(nt): name
+        if(_): {nt != "string"} [ set(name): "" ]
+        if(_): first [
+            if(_): {name != ""} [ sbsheetrename(_): 0 name ]
+        ]
+        else(_): [
+            sbsheetindex(dup): name
+            if(_): {dup >= 0} [ set(name): "" ]
+            sbsheetadd(si): name
+            sbsheetswitch(_): si
+        ]
+        set(first): false
+        sb_load_table(end): s start styles
+        sb_next_table(start): s end
+    ]
+    sbsheetswitch(_): 0
+]
+
+# One table:table from start into the current sheet; where it ends.
+sb_load_table(r): s start styles [
+    len(n): s
+    set(i): start
+    set(row): 0
+    set(col): 0
+    set(rows_rep): 1
+    vec(rowbuf): ""
+    set(cols_rep): 1
+    set(formula): null
+    set(vtype): ""
+    set(value): null
+    set(bvalue): null
+    set(text): ""
+    set(style): 0
+    set(paras): 0
+    set(in_p): false
+    set(hidden): 0
+    set(in_cell): false
+    set(done): false
+    while(_): {i < n && done = false} [
+        byte(b): s i
+        if(_): {b != 60} [
+            sb_next_lt(j): s i n
+            if(_): {in_p && hidden = 0} [
+                sb_xml_text(t): s i j
+                concat(text): text t
+            ]
+            set(i): j
+        ]
+        else(_): [
+            sb_xml_tag(tag): s i
+            at(kind): tag 0
+            at(name): tag 1
+            at(attrs): tag 2
+            at(i): tag 3
+            set(finish): false
+            if(_): {name = "table:table-row" && (kind = "open" || kind = "empty")} [
+                sb_attr_int(rows_rep): attrs "table:number-rows-repeated" 1
+                set(col): 0
+                vec(rowbuf): ""
+                if(_): {kind = "empty"} [ set(row): {row + rows_rep} ]
+            ]
+            elif(_): {name = "table:table-row" && kind = "close"} [
+                len(cells): rowbuf
+                if(_): {cells > 0} [
+                    set(k): 0
+                    while(_): {k < rows_rep && row + k < SB_ROWS} [
+                        set(m): 0
+                        while(_): {m < cells} [
+                            at(entry): rowbuf m
+                            at(ec): entry 0
+                            at(et): entry 1
+                            at(es): entry 2
+                            sb_set_index(_): {(row + k) * SB_COLS + ec} et
+                            if(_): {es != 0} [ sbf_store(_): {(row + k) * SB_COLS + ec} es ]
+                            set(m): {m + 1}
+                        ]
+                        set(k): {k + 1}
+                    ]
+                ]
+                set(row): {row + rows_rep}
+            ]
+            elif(_): {(name = "table:table-cell" || name = "table:covered-table-cell") && (kind = "open" || kind = "empty")} [
+                sb_attr_int(cols_rep): attrs "table:number-columns-repeated" 1
+                sb_xml_attr(formula): attrs "table:formula"
+                sb_xml_attr(style_id): attrs "table:style-name"
+                set(style): 0
+                if(_): {style_id != null} [ btget(style): styles style_id 0 ]
+                sb_xml_attr(vtype): attrs "office:value-type"
+                typeof(tv): vtype
+                if(_): {tv = "null"} [ set(vtype): "" ]
+                sb_xml_attr(value): attrs "office:value"
+                sb_xml_attr(bvalue): attrs "office:boolean-value"
+                set(text): ""
+                set(paras): 0
+                set(in_cell): true
+                if(_): {kind = "empty"} [ set(finish): true ]
+            ]
+            elif(_): {(name = "table:table-cell" || name = "table:covered-table-cell") && kind = "close"} [ set(finish): true ]
+            elif(_): {name = "text:p" && kind = "open" && in_cell} [
+                if(_): {hidden = 0} [
+                    if(_): {paras > 0} [ concat(text): text " " ]
+                    set(paras): {paras + 1}
+                ]
+                set(in_p): true
+            ]
+            elif(_): {name = "text:p" && kind = "close"} [ set(in_p): false ]
+            elif(_): {name = "office:annotation" && kind = "open"} [ set(hidden): {hidden + 1} ]
+            elif(_): {name = "office:annotation" && kind = "close"} [ set(hidden): {hidden - 1} ]
+            elif(_): {in_p && hidden = 0 && (name = "text:s" || name = "text:tab" || name = "text:line-break")} [
+                set(count): 1
+                if(_): {name = "text:s"} [ sb_attr_int(count): attrs "text:c" 1 ]
+                str_repeat(sp): " " count
+                concat(text): text sp
+            ]
+            elif(_): {name = "table:table" && kind = "close"} [ set(done): true ]
+            if(_): finish [
+                set(stored): text
+                typeof(tf): formula
+                typeof(tval): value
+                if(_): {tf = "string"} [
+                    str_find(eq): formula "=" 0
+                    len(fl): formula
+                    slice(body): formula {eq + 1} {fl - eq - 1}
+                    sb_tokens(toks): body
+                    sb_emit(plain): toks false
+                    concat(stored): "=" plain
+                ]
+                elif(_): {(vtype = "float" || vtype = "percentage" || vtype = "currency") && tval = "string"} [ set(stored): value ]
+                elif(_): {vtype = "boolean"} [
+                    set(stored): "FALSE"
+                    if(_): {bvalue = "true"} [ set(stored): "TRUE" ]
+                ]
+                if(_): {stored != "" || style != 0} [
+                    set(k): 0
+                    while(_): {k < cols_rep && col + k < SB_COLS} [
+                        vec(entry): ""
+                        push(_): entry {col + k}
+                        push(_): entry stored
+                        push(_): entry style
+                        push(_): rowbuf entry
+                        set(k): {k + 1}
+                    ]
+                ]
+                set(col): {col + cols_rep}
+                set(in_cell): false
+                set(in_p): false
+            ]
+        ]
+    ]
+    set(r): i
+]
+
+sbsheetload(r): text kind [
+    sbsheetreset(_):
+    if(_): {kind = "csv"} [ sb_load_csv(r): text ]
+    else(_): [ sb_load_fods(r): text ]
+]
+
+# --- the GUI: shared ----------------------------------------------------------
+
+sb_ui_text(r): x y text color [
+    set(canvas): sb_canvas?
+    set(font): sb_uifont?
+    if(_): {font > 0} [ canvasfonttext(r): canvas x y text color font SB_UIPX ]
+    else(_): [ canvastext(r): canvas x {y + 4} text color ]
+]
+
+sb_ui_width(r): text [
+    set(font): sb_uifont?
+    if(_): {font > 0} [ fontwidth(r): font SB_UIPX text ]
+    else(_): [
+        len(n): text
+        set(r): {n * 7}
+    ]
+]
+
+# The longest start of text that fits in width pixels of the UI font.
+sb_fit(r): text width [
+    sb_ui_width(w): text
+    set(r): text
+    if(_): {w > width} [
+        set(r): ""
+        set(i): 0
+        len(n): text
+        set(go): {i < n}
+        while(_): go [
+            utf8_next(next): text i
+            slice(piece): text 0 next
+            sb_ui_width(w): piece
+            if(_): {w > width} [ set(go): false ]
+            else(_): [
+                set(r): piece
+                set(i): next
+                set(go): {i < n}
+            ]
+        ]
+    ]
+]
+
+# A font for the program's own labels, from the usual places.
+sb_find_ui_font(r): [
+    set(r): 0
+    vec(paths): ""
+    getenv(win): "WINDIR"
+    typeof(tw): win
+    if(_): {tw = "string"} [
+        concat(p): win "/Fonts/segoeui.ttf"
+        push(_): paths p
+        concat(p): win "/Fonts/tahoma.ttf"
+        push(_): paths p
+        concat(p): win "/Fonts/arial.ttf"
+        push(_): paths p
+    ]
+    push(_): paths "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+    push(_): paths "/usr/share/fonts/TTF/DejaVuSans.ttf"
+    push(_): paths "/usr/share/fonts/dejavu/DejaVuSans.ttf"
+    push(_): paths "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+    push(_): paths "/System/Library/Fonts/Supplemental/Arial.ttf"
+    len(n): paths
+    set(i): 0
+    while(_): {i < n && r = 0} [
+        at(p): paths i
+        file_exists(e): p
+        if(_): e [ loadfont(r): p ]
+        set(i): {i + 1}
+    ]
+]
+
+sb_status(r): text [
+    set(sb_message): text!
+    set(r): 0
+]
+
+sb_canvas_size(r): [
+    set(canvas): sb_canvas?
+    getwidth(w): canvas
+    getheight(h): canvas
+    if(_): {w < 50} [ set(w): SB_WIDTH ]
+    if(_): {h < 50} [ set(h): {SB_HEIGHT - 40} ]
+    vec(r): ""
+    push(_): r w
+    push(_): r h
+]
+
+sb_draw_status(r): w h [
+    set(canvas): sb_canvas?
+    canvasfill(_): canvas 0 {h - SB_STATUSH} w SB_STATUSH 15263976
+    canvasline(_): canvas 0 {h - SB_STATUSH} w {h - SB_STATUSH} 13158600
+    set(path): sb_path?
+    set(name): "Untitled"
+    if(_): {path != ""} [ sb_basename(name): path ]
+    set(dirty): sb_dirty?
+    if(_): {dirty = true} [ concat(name): name " *" ]
+    set(msg): sb_message?
+    set(left): sb_status_left?
+    set(mode): sb_mode?
+    if(_): {mode = "sheet"} [
+        sbe_stats(st):
+        if(_): {st != ""} [ set(left): st ]
+    ]
+    if(_): {msg != ""} [ set(left): msg ]
+    sb_ui_text(_): 8 {h - SB_STATUSH + 3} left 3355443
+    sb_ui_width(nw): name
+    sb_ui_text(_): {w - nw - 10} {h - SB_STATUSH + 3} name 3355443
+    set(r): 0
+]
+
+# The file-name or yes/no box over everything else.
+sb_draw_dialog(r): w h [
+    set(kind): sb_dialog?
+    set(r): 0
+    if(_): {kind = ""} [ return(_): r ]
+    if(_): {kind = "help"} [
+        sbe_draw_help(_): w h
+        return(_): r
+    ]
+    set(canvas): sb_canvas?
+    set(bw): 560
+    if(_): {bw > w - 20} [ set(bw): {w - 20} ]
+    set(bh): 116
+    str_trunc(x): {(w - bw) / 2}
+    str_trunc(y): {(h - bh) / 3}
+    canvasfill(_): canvas {x + 3} {y + 3} bw bh 10066329
+    canvasfill(_): canvas x y bw bh 16250871
+    canvasrect(_): canvas x y bw bh 7368816
+    set(title): "Open file"
+    if(_): {kind = "save"} [ set(title): "Save as" ]
+    if(_): {kind = "discard"} [ set(title): "Discard the unsaved changes?" ]
+    if(_): {kind = "rename"} [ set(title): "Rename the sheet" ]
+    if(_): {kind = "delsheet"} [
+        set(dcur): sb_sheet?
+        sbsheetname(dname): dcur
+        concat(title): "Delete the sheet " dname "?"
+    ]
+    sb_ui_text(_): {x + 14} {y + 12} title 2236962
+    if(_): {kind = "discard"} [
+        sb_ui_text(_): {x + 14} {y + 48} "Enter: discard them      Esc: keep editing" 4473924
+    ]
+    elif(_): {kind = "delsheet"} [
+        sb_ui_text(_): {x + 14} {y + 48} "Enter: delete it and its cells      Esc: keep it" 4473924
+    ]
+    else(_): [
+        canvasfill(_): canvas {x + 14} {y + 40} {bw - 28} 28 16777215
+        canvasrect(_): canvas {x + 14} {y + 40} {bw - 28} 28 8421504
+        set(text): sb_dlg_text?
+        sb_ui_width(tw): text
+        set(room): {bw - 48}
+        set(shown): text
+        # long paths show their end
+        while(_): {tw > room} [
+            utf8_next(cut): shown 0
+            len(sl): shown
+            slice(shown): shown cut {sl - cut}
+            sb_ui_width(tw): shown
+        ]
+        sb_ui_text(_): {x + 20} {y + 45} shown 0
+        canvasfill(_): canvas {x + 21 + tw} {y + 44} 2 20 0
+        set(hint): ".ods, .fods or .csv"
+$ifdef SB_PAD
+        set(mode): sb_mode?
+        if(_): {mode = "pad"} [ set(hint): ".fodt or .txt" ]
+$endif
+        concat(hint): "Enter: OK    Esc: cancel    Formats: " hint
+        if(_): {kind = "rename"} [ set(hint): "Enter: rename    Esc: cancel    Formulas follow the new name" ]
+        sb_ui_text(_): {x + 14} {y + 82} hint 6316128
+    ]
+]
+
+sb_dialog_open(r): kind [
+    set(sb_dialog): kind!
+    set(path): sb_path?
+$ifdef SB_PAD
+    set(mode): sb_mode?
+$endif
+    set(text): path
+    if(_): {text = ""} [
+        getcwd(cwd):
+        set(name): "untitled.fods"
+$ifdef SB_PAD
+        if(_): {mode = "pad"} [ set(name): "untitled.fodt" ]
+$endif
+        if(_): {kind = "open"} [ set(name): "" ]
+        concat(text): cwd "/" name
+    ]
+    elif(_): {kind = "open"} [
+        sb_basename(base): path
+        len(pl): path
+        len(bl): base
+        slice(text): path 0 {pl - bl}
+    ]
+    set(sb_dlg_text): text!
+    set(r): 0
+]
+
+sb_is_dirty(r): [
+    set(r): sb_dirty?
+    if(_): {r != true} [ set(r): false ]
+]
+
+sb_quit(r): window [
+    set(r): 0
+    set(busy): sb_quitting?
+    if(_): {busy = true} [ return(r): r ]
+    set(sb_quitting): true!
+    uilock(_):
+    set(mode): sb_mode?
+    if(_): {mode != "pad"} [ sb_sheet_commit(_): ]
+    sb_is_dirty(dirty):
+    uiunlock(_):
+    set(choice): "quit"
+    if(_): dirty [ savechanges(choice): ]
+    if(_): {choice = "save"} [
+        set(path): sb_path?
+        if(_): {path = ""} [ sb_pick(path): "save" ]
+        if(_): {path != ""} [
+            uilock(_):
+            sb_save(saved): path
+            sb_redraw(_):
+            uiunlock(_):
+            if(_): saved [ set(choice): "quit" ]
+        ]
+    ]
+    if(_): {choice = "quit"} [ destroy(_): window ]
+    set(sb_quitting): false!
+]
+
+# New, open, save and save as, asking first when changes would be lost.
+sb_action(r): action [
+    set(r): 0
+    if(_): {action = "print"} [
+        set(mode): sb_mode?
+        if(_): {mode = "pad"} [ printpreview(_): "Novosibirsk.pdf" false ]
+        else(_): [ printpreview(_): "Siberia.pdf" true ]
+        return(r): r
+    ]
+    sb_status(_): ""
+    sb_is_dirty(dirty):
+    if(_): {(action = "new" || action = "open" || action = "pick-open" || action = "recent") && dirty} [
+        set(sb_dlg_next): action!
+        set(sb_dialog): "discard"!
+        return(_): r
+    ]
+    if(_): {action = "new"} [ sb_new(_): ]
+    elif(_): {action = "open"} [ sb_dialog_open(_): "open" ]
+    elif(_): {action = "save"} [
+        set(path): sb_path?
+        if(_): {path = ""} [ sb_dialog_open(_): "save" ]
+        else(_): [ sb_save(_): path ]
+    ]
+    elif(_): {action = "saveas"} [ sb_dialog_open(_): "save" ]
+    elif(_): {action = "pick-open"} [
+        sb_pick(p): "open"
+        if(_): {p != ""} [ sb_open(_): p ]
+    ]
+    elif(_): {action = "pick-save"} [
+        set(path): sb_path?
+        if(_): {path = ""} [ sb_action(_): "pick-saveas" ]
+        else(_): [ sb_save(_): path ]
+    ]
+    elif(_): {action = "pick-saveas"} [
+        sb_pick(p): "save"
+        if(_): {p != ""} [ sb_save(_): p ]
+    ]
+    elif(_): {action = "recent"} [
+        set(p): sb_recent_pick?
+        sb_open(_): p
+    ]
+]
+
+# --- the File menu: document actions, print preview, recent files and Exit.
+# Siberia keeps ~/.siberia-recent, Novosibirsk ~/.novosibirsk-recent.
+
+sb_recent_app(r): [
+    set(r): "siberia"
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [ set(r): "novosibirsk" ]
+]
+
+sb_menu_refresh(r): [
+    set(r): 0
+    set(m): sb_filemenu?
+    typeof(mt): m
+    if(_): {mt != "integer"} [ return(_): r ]
+    if(_): {m = 0} [ return(_): r ]
+    sb_recent_app(app):
+    recentfiles(list): app
+    filemenuitems(items): list
+    setitems(_): m items
+]
+
+sb_remember(r): path [
+    set(r): 0
+    sb_recent_app(app):
+    recentadd(_): app path
+    sb_menu_refresh(_):
+]
+
+# an item of the File menu (its index)
+sbmenu(r): index [
+    set(r): 0
+    sb_recent_app(app):
+    recentfiles(list): app
+    filemenuaction(pick): index list
+    at(what): pick 0
+    at(path): pick 1
+    set(action): ""
+    if(_): {what = "new"} [ set(action): "new" ]
+    elif(_): {what = "open"} [ set(action): "pick-open" ]
+    elif(_): {what = "save"} [ set(action): "pick-save" ]
+    elif(_): {what = "saveas"} [ set(action): "pick-saveas" ]
+    elif(_): {what = "print"} [ set(action): "print" ]
+    elif(_): {what = "recent"} [
+        set(sb_recent_pick): path!
+        set(action): "recent"
+    ]
+    elif(_): {what = "exit"} [ set(action): "exit" ]
+    if(_): {action = ""} [ return(_): r ]
+    if(_): {action = "exit"} [
+        sb_quit(r): sb_window?
+        return(r): r
+    ]
+    uilock(_):
+    set(dialog): sb_dialog?
+    if(_): {dialog = ""} [
+        set(mode): sb_mode?
+        if(_): {mode != "pad"} [ sb_sheet_commit(_): ]
+        sb_action(_): action
+    ]
+    if(_): {action != "exit"} [
+$ifdef SB_PAD
+        set(mode): sb_mode?
+        if(_): {mode = "pad"} [ sb_pad_tool_labels(_): ]
+$endif
+        sb_redraw(_):
+    ]
+    uiunlock(_):
+]
+
+# Petersburg's Open or Save dialog for the sheet or the document: the
+# chosen path, or "" (it blocks until it is answered)
+sb_pick(r): kind [
+    set(mode): sb_mode?
+    set(filters): "Spreadsheets (*.ods;*.fods)|*.ods;*.fods|OpenDocument (*.ods)|*.ods|Flat OpenDocument (*.fods)|*.fods|CSV (*.csv)|*.csv|All files|*"
+    set(what): "spreadsheet"
+    if(_): {mode = "pad"} [
+        set(filters): "Documents (*.fodt)|*.fodt|Plain text (*.txt)|*.txt|All files|*"
+        set(what): "document"
+    ]
+    concat(title): "Open a " what
+    if(_): {kind = "save"} [ concat(title): "Save the " what " as" ]
+    set(start): sb_path?
+    getenv(os): "OS"
+    set(poll): ""
+    if(_): {os = "Moscow"} [ set(poll): "petersburg_poll_events" ]
+    pfd_open(r): kind title start filters poll
+]
+
+sb_new(r): [
+$ifdef SB_PAD
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [ sbpadreset(_): ] else(_): [ sb_sheet_new(_): ]
+$else
+    sb_sheet_new(_):
+$endif
+    set(sb_path): ""!
+    set(sb_dirty): false!
+    set(r): 0
+]
+
+sb_sheet_new(r): [
+    sbsheetreset(_):
+    set(sb_row): 0!
+    set(sb_col): 0!
+    set(sb_top): 0!
+    set(sb_left): 0!
+    set(sb_edit): false!
+    set(sb_buf): ""!
+    set(r): 0
+]
+
+sb_open(r): path [
+    set(r): false
+$ifdef SB_PAD
+    set(mode): sb_mode?
+$endif
+    sb_extension(ext): path
+    set(packed): {ext = ".odt" || ext = ".xlsx" || ext = ".docx"}
+$ifdef SB_PAD
+    if(_): {ext = ".ods" && mode = "pad"} [ set(packed): true ]
+$endif
+    if(_): packed [
+        sb_status(_): "Packed (zip) files other than .ods are not supported: save it as flat ODF (.fods/.fodt) first"
+        return(_): r
+    ]
+    if(_): {ext = ".ods"} [
+        # an OpenDocument package: its content.xml has the same tables
+        sb_ods_read(text): path
+    ]
+    else(_): [ sb_read(text): path ]
+    typeof(tt): text
+    if(_): {tt != "string"} [
+        concat(msg): "Cannot read " path
+        sb_status(_): msg
+        return(_): r
+    ]
+$ifdef SB_PAD
+    if(_): {mode = "pad"} [
+        set(kind): "txt"
+        if(_): {ext = ".fodt"} [ set(kind): "fodt" ]
+        sbpadload(err): text kind
+        sb_apply_font(_):
+        sb_pad_tool_labels(_):
+    ]
+    else(_): [
+$endif
+        set(kind): "fods"
+        if(_): {ext = ".csv" || ext = ".txt"} [ set(kind): "csv" ]
+        sb_sheet_new(_):
+        sbsheetload(err): text kind
+$ifdef SB_PAD
+    ]
+$endif
+    if(_): {err != ""} [
+        concat(msg): "Cannot open " path ": " err
+        sb_status(_): msg
+        return(_): r
+    ]
+    set(sb_path): path!
+    set(sb_dirty): false!
+    sb_remember(_): path
+    sb_basename(base): path
+    concat(msg): "Opened " base
+    sb_status(_): msg
+    set(r): true
+]
+
+sb_save(r): path [
+    set(r): false
+$ifdef SB_PAD
+    set(mode): sb_mode?
+$endif
+    sb_extension(ext): path
+    set(packed): {ext = ".odt" || ext = ".xlsx" || ext = ".docx"}
+$ifdef SB_PAD
+    if(_): {ext = ".ods" && mode = "pad"} [ set(packed): true ]
+$endif
+    if(_): packed [
+        sb_status(_): "Packed (zip) files other than .ods are not supported: use .ods, .fods or .fodt"
+        return(_): r
+    ]
+    if(_): {ext = ".ods"} [
+        sb_ods_write(ok): path
+        sb_saved(r): path ext ok
+        return(_): r
+    ]
+$ifdef SB_PAD
+    if(_): {ext = ""} [
+        if(_): {mode = "pad"} [ concat(path): path ".fodt" ] else(_): [ concat(path): path ".fods" ]
+        sb_extension(ext): path
+    ]
+    if(_): {mode = "pad"} [
+        if(_): {ext = ".fodt"} [ sbpadfodt(text): ] else(_): [ sbpadtext(text): ]
+    ]
+    else(_): [
+        if(_): {ext = ".csv"} [ sbsheetcsv(text): ] else(_): [ sbsheetfods(text): ]
+    ]
+$else
+    if(_): {ext = ""} [
+        concat(path): path ".fods"
+        sb_extension(ext): path
+    ]
+    if(_): {ext = ".csv"} [ sbsheetcsv(text): ] else(_): [ sbsheetfods(text): ]
+$endif
+    sb_write(ok): path text
+    sb_saved(r): path ext ok
+]
+
+# after a write: the sheet is clean and named path, or why not
+sb_saved(r): path ext ok [
+    set(r): false
+    if(_): ok [
+        set(sb_path): path!
+        set(sb_dirty): false!
+        sb_remember(_): path
+        sb_basename(base): path
+        concat(msg): "Saved " base
+        if(_): {ext = ".csv"} [ concat(msg): msg " (formulas as their values)" ]
+        sb_status(_): msg
+        set(r): true
+    ]
+    else(_): [
+        concat(msg): "Cannot write " path
+        sb_status(_): msg
+    ]
+]
+
+# --- .ods: an OpenDocument spreadsheet package (a zip) -----------------------
+# Its content.xml holds the tables as a .fods does, under
+# office:document-content; zip_read_text and zip_write_texts (native) read
+# and write the package. Siberia writes the parts stored (uncompressed),
+# mimetype first, with a manifest, as ODF asks.
+
+$define SB_ODS_MIME "application/vnd.oasis.opendocument.spreadsheet"
+
+sb_ods_read_into(r): box path [
+    zip_read_text(t): path "content.xml"
+    btput(_): box "text" t
+    set(r): 0
+]
+
+# content.xml's text, or null (not a package, or no zip_read_text here)
+sb_ods_read(r): path [
+    btree(box):
+    try(failed): "sb_ods_read_into" box path
+    btget(r): box "text" null
+]
+
+# the workbook as content.xml
+sbsheetodscontent(r): [
+    sbsheetfods(t):
+    re_replace(t): "<office:document " t "<office:document-content "
+    re_replace(t): " office:mimetype=\"[^\"]*\"" t ""
+    re_replace(r): "</office:document>" t "</office:document-content>"
+]
+
+sb_ods_write_into(r): box path [
+    sbsheetodscontent(content):
+    set(x): "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    set(ns): "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\""
+    concat(styles): x "<office:document-styles " ns " office:version=\"1.2\"/>\n"
+    concat(meta): x "<office:document-meta " ns " xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\" office:version=\"1.2\"><office:meta><meta:generator>Siberia (USSR)</meta:generator></office:meta></office:document-meta>\n"
+    concat(manifest): x "<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\">\n"
+    concat(manifest): manifest " <manifest:file-entry manifest:full-path=\"/\" manifest:version=\"1.2\" manifest:media-type=\"" SB_ODS_MIME "\"/>\n"
+    concat(manifest): manifest " <manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/>\n"
+    concat(manifest): manifest " <manifest:file-entry manifest:full-path=\"styles.xml\" manifest:media-type=\"text/xml\"/>\n"
+    concat(manifest): manifest " <manifest:file-entry manifest:full-path=\"meta.xml\" manifest:media-type=\"text/xml\"/>\n"
+    concat(manifest): manifest "</manifest:manifest>\n"
+    vec(names): ""
+    vec(texts): ""
+    push(_): names "mimetype"
+    push(_): texts SB_ODS_MIME
+    push(_): names "content.xml"
+    push(_): texts content
+    push(_): names "styles.xml"
+    push(_): texts styles
+    push(_): names "meta.xml"
+    push(_): texts meta
+    push(_): names "META-INF/manifest.xml"
+    push(_): texts manifest
+    zip_write_texts(ok): path names texts
+    btput(_): box "ok" ok
+    set(r): 0
+]
+
+# true when the .ods was written
+sb_ods_write(r): path [
+    btree(box):
+    try(failed): "sb_ods_write_into" box path
+    btget(r): box "ok" false
+]
+
+# A key while the dialog is up.
+sb_dialog_key(r): key [
+    set(r): 0
+    set(kind): sb_dialog?
+    if(_): {kind = "help"} [
+        set(sb_dialog): ""!
+        return(_): r
+    ]
+    set(ctrl): sb_ctrl?
+    if(_): {key = SB_KEY_ESC} [ set(sb_dialog): ""! ]
+    elif(_): {key = SB_KEY_ENTER || key = SB_KEY_KP_ENTER} [
+        set(sb_dialog): ""!
+        if(_): {kind = "discard"} [
+            set(next): sb_dlg_next?
+            set(sb_dirty): false!
+            sb_action(_): next
+        ]
+        elif(_): {kind = "delsheet"} [ sbs_delete_done(_): ]
+        elif(_): {kind = "rename"} [
+            set(text): sb_dlg_text?
+            str_trim(text): text
+            sbs_rename_done(_): text
+        ]
+        else(_): [
+            set(text): sb_dlg_text?
+            str_trim(text): text
+            if(_): {text != ""} [
+                if(_): {kind = "open"} [ sb_open(_): text ] else(_): [ sb_save(_): text ]
+            ]
+        ]
+    ]
+    elif(_): {key = SB_KEY_BACKSPACE} [
+        set(text): sb_dlg_text?
+        sb_drop_last(text): text
+        set(sb_dlg_text): text!
+    ]
+    elif(_): {key = 85 && ctrl = true} [ set(sb_dlg_text): ""! ]
+]
+
+sb_dialog_char(r): s [
+    set(kind): sb_dialog?
+    if(_): {kind != "discard" && kind != "help" && kind != "delsheet"} [
+        set(text): sb_dlg_text?
+        concat(text): text s
+        set(sb_dlg_text): text!
+    ]
+    set(r): 0
+]
+
+sb_modifier(r): key down [
+    set(r): true
+    if(_): {key = 340 || key = 344} [ set(sb_shift): down! ]
+    elif(_): {key = 341 || key = 345} [ set(sb_ctrl): down! ]
+    elif(_): {key = 342 || key = 346} [ set(sb_alt): down! ]
+    else(_): [ set(r): false ]
+]
+
+# Ctrl shortcuts both modes share; true when the key was one.
+sb_common_key(r): key [
+    set(r): false
+    set(ctrl): sb_ctrl?
+    set(shift): sb_shift?
+    set(alt): sb_alt?
+    set(mode): sb_mode?
+    if(_): {ctrl != true} [
+        if(_): {key = SB_KEY_F1} [
+            sb_help(_):
+            set(r): true
+        ]
+        # Shift+F11: a new sheet
+        if(_): {key = 300 && shift = true && mode = "sheet"} [
+            sb_sheet_commit(_):
+            sbs_tabs(tl):
+            len(tn): tl
+            at(plus): tl {tn - 1}
+            at(px): plus 0
+            sbs_tab_click(_): {px + 1} false
+            set(r): true
+        ]
+        # Alt+= : AutoSum (the "=" its char event brings is dropped)
+        if(_): {alt = true && key = 61 && mode = "sheet"} [
+            sb_sheet_commit(_):
+            sbe_autosum(_):
+            set(sb_skipchar): true!
+            set(r): true
+        ]
+        return(_): r
+    ]
+    set(r): true
+    if(_): {mode = "sheet" && (key = SB_KEY_PAGE_DOWN || key = SB_KEY_PAGE_UP)} [
+        sb_sheet_commit(_):
+        set(dir): 1
+        if(_): {key = SB_KEY_PAGE_UP} [ set(dir): -1 ]
+        sbsheetstep(_): dir
+        return(_): r
+    ]
+    if(_): {mode = "sheet" && (key = 67 || key = 88 || key = 86 || key = 65)} [
+        sb_sheet_commit(_):
+        if(_): {key = 67} [ sbe_copy(_): false ]
+        elif(_): {key = 88} [ sbe_copy(_): true ]
+        elif(_): {key = 86} [ sbe_paste(_): ]
+        else(_): [ sbe_select_all(_): ]
+        sb_reveal(_):
+        return(_): r
+    ]
+    if(_): {mode = "sheet" && (key = 90 || key = 89 || key = 68)} [
+        if(_): {key = 90} [ sbm_undo(_): ]
+        elif(_): {key = 89} [ sbm_redo(_): ]
+        else(_): [
+            set(row): sb_row?
+            set(col): sb_col?
+            if(_): {row > 0} [
+                sbm_text_at(above): {row - 1} col
+                sbm_shift_formula(t): above 1 0
+                sbm_mark(_):
+                sbm_put(_): row col t
+            ]
+        ]
+        set(sb_dirty): true!
+        return(_): r
+    ]
+    if(_): {key = 78} [ sb_action(_): "new" ]
+    elif(_): {key = 79} [ sb_action(_): "open" ]
+    elif(_): {key = 83 && shift = true} [ sb_action(_): "saveas" ]
+    elif(_): {key = 83} [ sb_action(_): "save" ]
+    elif(_): {key = 81} [
+        set(window): sb_window?
+        close(_): window
+    ]
+    else(_): [ set(r): false ]
+]
+
+sb_help(r): [
+$ifdef SB_PAD
+    set(mode): sb_mode?
+$endif
+    set(title): "Siberia"
+$ifdef SB_PAD
+    if(_): {mode = "pad"} [
+        set(title): "Novosibirsk"
+        set(text): "Type to write. Arrows, Home/End, Ctrl+Home/End and Page Up/Down move the cursor. Shift with the arrows, Home/End or a click selects text (Ctrl+A all); typing or Delete replaces it. FONT, B and I (Ctrl+B, Ctrl+I) give the selected text a family, bold or italic, or the whole document when nothing is selected; - and + change the size (Ctrl+[ and Ctrl+]). Holding an arrow keeps moving and scrolls the page. Sheets: the tabs under the grid switch (Ctrl+Page Down/Up too), + (or Shift+F11) adds one, a double click renames it and a right click deletes it; Sheet2.A1 (or Sheet2!A1, 'My data'.A1) is a cell of another sheet. Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+Q quit. Files: .fodt (OpenDocument text) or .txt."
+    ]
+    else(_): [
+$else
+    if(_): true [
+$endif
+        set(text): "Arrows, Tab, Enter, Page Up/Down and Ctrl+Home move between cells. Type to replace a cell; F2, a double click or a click on the formula bar edits it with a caret (Left/Right/Home/End move in the text); Enter keeps it, Esc cancels, Delete clears. Shift with the arrows, a Shift+click or a drag with the mouse selects cells, Ctrl+A everything; the status bar shows their Sum, Average and Count. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste cells (formulas follow); SUM or Alt+= puts a SUM under the selection or the numbers above. Formulas start with =: + - * / ^ & %, comparisons, A1 references, A1:B5 ranges and SUM AVERAGE MIN MAX COUNT ABS INT ROUND SQRT MOD POWER IF AND OR NOT LEN UPPER LOWER PI. Sheets: the tabs under the grid switch (Ctrl+Page Down/Up too), + (or Shift+F11) adds one, a double click renames it and a right click deletes it; Sheet2.A1 (or Sheet2!A1, 'My data'.A1) is a cell of another sheet. Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+Q quit. Files: .ods and .fods (OpenDocument) or .csv."
+    ]
+    # a box drawn over the window (the native message box is too small)
+    sbe_help(_): title text
+    set(r): 0
+]
+
+# --- the GUI: sheet -----------------------------------------------------------
+
+sb_visible_rows(r): h [
+    str_trunc(r): {(h - SB_BARH - SB_ROWH - SB_FOOTH - PSB_THICK) / SB_ROWH}
+    if(_): {r < 1} [ set(r): 1 ]
+]
+
+sb_widths(r): [
+    set(sheets): sb_sheets?
+    set(cur): sb_sheet?
+    at(sheet): sheets cur
+    getf(r): sheet "widths"
+]
+
+sb_col_width(r): col [
+    sb_widths(widths):
+    btget(r): widths col SB_COLW
+]
+
+# Pixel offset of a column edge, relative to the first visible column.
+sb_col_offset(r): first end [
+    sb_widths(widths):
+    set(r): 0
+    while(_): {first < end} [
+        btget(width): widths first SB_COLW
+        add(r): r width
+        add(first): first 1
+    ]
+]
+
+sb_col_at(r): x left [
+    sb_widths(widths):
+    set(r): left
+    set(rem): {x - SB_HEADW}
+    if(_): {rem < 0} [ return(r): {left - 1} ]
+    while(_): {r < SB_COLS} [
+        btget(width): widths r SB_COLW
+        if(_): {rem < width} [ return(r): r ]
+        set(rem): {rem - width}
+        add(r): r 1
+    ]
+]
+
+# Hit the divider within four pixels on either side of a column boundary.
+sb_header_divider(r): x y [
+    set(r): -1
+    if(_): {y < SB_BARH || y >= SB_BARH + SB_ROWH || x < SB_HEADW} [ return(r): r ]
+    set(left): sb_left?
+    sb_col_at(col): {x - 5} left
+    if(_): {col < left || col >= SB_COLS - 1} [ return(r): r ]
+    sb_col_offset(edge): left {col + 1}
+    add(edge): edge SB_HEADW
+    if(_): {x >= edge - 4 && x <= edge + 4} [ set(r): col ]
+]
+
+sb_visible_cols(r): w [
+    set(left): sb_left?
+    sb_col_at(end): {w - PSB_THICK} left
+    set(r): {end - left}
+    if(_): {r < 1} [ set(r): 1 ]
+]
+
+# Scrolls so that the current cell is in view.
+sb_reveal(r): [
+    sb_canvas_size(size):
+    at(w): size 0
+    at(h): size 1
+    sb_visible_rows(vr): h
+    set(row): sb_row?
+    set(col): sb_col?
+    set(top): sb_top?
+    set(left): sb_left?
+    if(_): {row < top} [ set(top): row ]
+    if(_): {row >= top + vr} [ set(top): {row - vr + 1} ]
+    if(_): {col < left} [ set(left): col ]
+    sb_col_offset(edge): left {col + 1}
+    while(_): {left < col && edge > w - SB_HEADW - PSB_THICK} [
+        sb_col_width(width): left
+        set(edge): {edge - width}
+        add(left): left 1
+    ]
+    set(sb_top): top!
+    set(sb_left): left!
+    set(r): 0
+]
+
+pp_layout(r): box [
+$ifdef SB_PAD
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [
+        sb_pad_print_layout(r): box
+        return(r): r
+    ]
+$endif
+    pp_content(content): box
+    at(w): content 2
+    at(h): content 3
+    at(scale): content 4
+    set(unit): {scale * 0.75}
+    str_trunc(rows): {h / (SB_ROWH * unit)}
+    set(lastrow): sb_maxrow?
+    set(lastcol): sb_maxcol?
+    if(_): {lastrow < 0} [ set(lastrow): 0 ]
+    if(_): {lastcol < 0} [ set(lastcol): 0 ]
+    vec(r): ""
+    set(top): 0
+    while(_): {top <= lastrow} [
+        set(bottom): {top + rows - 1}
+        if(_): {bottom > lastrow} [ set(bottom): lastrow ]
+        set(left): 0
+        while(_): {left <= lastcol} [
+            set(right): left
+            sb_col_width(total): right
+            set(fit): true
+            while(_): {right < lastcol && fit} [
+                sb_col_width(next): {right + 1}
+                set(fit): {(total + next) * unit <= w}
+                if(_): fit [
+                    set(total): {total + next}
+                    set(right): {right + 1}
+                ]
+            ]
+            vec(page): ""
+            push(_): page top
+            push(_): page bottom
+            push(_): page left
+            push(_): page right
+            push(_): r page
+            set(left): {right + 1}
+        ]
+        set(top): {bottom + 1}
+    ]
+]
+
+pp_render(r): canvas box page [
+$ifdef SB_PAD
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [
+        sb_pad_print_render(r): canvas box page
+        return(r): r
+    ]
+$endif
+    pp_content(content): box
+    at(left_x): content 0
+    at(y): content 1
+    at(width): content 2
+    at(scale): content 4
+    set(unit): {scale * 0.75}
+    set(row_height): {SB_ROWH * unit}
+    set(font_size): {SB_UIPX * unit}
+    at(row): page 0
+    at(bottom): page 1
+    at(left): page 2
+    at(right): page 3
+    while(_): {row <= bottom} [
+        set(x): left_x
+        set(col): left
+        while(_): {col <= right} [
+            sb_col_width(cw): col
+            set(cw): {cw * unit}
+            if(_): {cw > width} [ set(cw): width ]
+            set(index): {row * SB_COLS + col}
+            sb_cell(cell): index
+            getf(style): cell "style"
+            set(fill): {(style >> 27) & SBF_COLOR_MASK}
+            if(_): {fill > 0} [ canvasfill(_): canvas x y cw row_height {fill - 1} ]
+            canvasrect(_): canvas x y cw row_height 14211288
+            getf(text): cell "text"
+            if(_): {text != ""} [
+                sb_value(value): index
+                sb_show_value(shown): value
+                sb_is_number(number): value
+                set(ink): {(style >> 2) & SBF_COLOR_MASK}
+                if(_): {ink > 0} [ set(ink): {ink - 1} ]
+                sbf_canvas_text(_): canvas {x + 2} {y + 2} shown ink style number cw font_size 4
+            ]
+            set(x): {x + cw}
+            set(col): {col + 1}
+        ]
+        set(y): {y + row_height}
+        set(row): {row + 1}
+    ]
+    set(r): 0
+]
+
+sb_sheet_draw(r): [
+    set(canvas): sb_canvas?
+    sb_canvas_size(size):
+    at(w): size 0
+    at(h): size 1
+    canvasclear(_): canvas 16777215
+    set(row): sb_row?
+    set(col): sb_col?
+    set(top): sb_top?
+    set(left): sb_left?
+    set(editing): sb_edit?
+    set(index): {row * SB_COLS + col}
+    # formula bar
+    canvasfill(_): canvas 0 0 w SB_BARH 16250871
+    canvasline(_): canvas 0 {SB_BARH - 1} w {SB_BARH - 1} 13158600
+    sb_cellname(name): index
+    sb_ui_text(_): 10 6 name 2236962
+    canvasline(_): canvas 64 4 64 {SB_BARH - 5} 13158600
+    if(_): {editing = true} [ set(content): sb_buf? ]
+    else(_): [
+        sb_cell(cur): index
+        getf(content): cur "text"
+    ]
+    set(shown): content
+    set(cw): 0
+    if(_): {editing = true} [
+        set(caret): sb_caret?
+        sbe_view(vw): content caret {w - 90}
+        at(shown): vw 0
+        at(cw): vw 1
+        set(inbar): sb_inbar?
+        if(_): {inbar = true} [ canvasfill(_): canvas 70 3 {w - 76} {SB_BARH - 7} 16777215 ]
+    ]
+    else(_): [ sb_fit(shown): content {w - 90} ]
+    sb_ui_text(_): 74 6 shown 0
+    if(_): {editing = true} [ canvasfill(_): canvas {75 + cw} 6 1 16 0 ]
+    # the selection, under the grid
+    sbe_has_range(multi):
+    if(_): multi [
+        sbe_bounds(sbb):
+        at(sr0): sbb 0
+        at(sc0): sbb 1
+        at(sr1): sbb 2
+        at(sc1): sbb 3
+        if(_): {sr0 < top} [ set(sr0): top ]
+        if(_): {sc0 < left} [ set(sc0): left ]
+        if(_): {sr1 >= sr0 && sc1 >= sc0} [
+            sb_col_offset(sx): left sc0
+            add(sx): sx SB_HEADW
+            set(sy): {SB_BARH + SB_ROWH + (sr0 - top) * SB_ROWH}
+            sb_col_offset(sw): sc0 {sc1 + 1}
+            set(sh): {(sr1 - sr0 + 1) * SB_ROWH}
+            if(_): {sx + sw > w} [ set(sw): {w - sx} ]
+            if(_): {sy + sh > h - SB_FOOTH} [ set(sh): {h - SB_FOOTH - sy} ]
+            if(_): {sw > 0 && sh > 0} [
+                canvasfill(_): canvas sx sy sw sh 14018815
+                canvasrect(_): canvas sx sy sw sh 2192198
+            ]
+        ]
+    ]
+    # headers
+    sb_visible_rows(vr): h
+    set(gy): {SB_BARH + SB_ROWH}
+    canvasfill(_): canvas 0 SB_BARH w SB_ROWH 15329769
+    canvasfill(_): canvas 0 SB_BARH SB_HEADW {h - SB_BARH - SB_FOOTH} 15329769
+    set(c): 0
+    set(x): SB_HEADW
+    while(_): {x < w - PSB_THICK && left + c < SB_COLS} [
+        sb_col_width(colw): {left + c}
+        sb_colname(cn): {left + c}
+        sb_ui_width(cnw): cn
+        set(fill): 15329769
+        if(_): {left + c = col} [
+            canvasfill(_): canvas x SB_BARH colw SB_ROWH 13883606
+        ]
+        str_trunc(cx): {x + (colw - cnw) / 2}
+        sb_ui_text(_): cx {SB_BARH + 3} cn 3355443
+        canvasline(_): canvas {x + colw} SB_BARH {x + colw} {h - SB_FOOTH} 14211288
+        add(x): x colw
+        set(c): {c + 1}
+    ]
+    set(k): 0
+    while(_): {k <= vr && top + k < SB_ROWS} [
+        set(y): {gy + k * SB_ROWH}
+        if(_): {top + k = row} [
+            canvasfill(_): canvas 0 y SB_HEADW SB_ROWH 13883606
+        ]
+        str_from_int(rn): {top + k + 1}
+        sb_ui_width(rnw): rn
+        str_trunc(rx): {(SB_HEADW - rnw) / 2}
+        sb_ui_text(_): rx {y + 3} rn 3355443
+        canvasline(_): canvas 0 {y + SB_ROWH} w {y + SB_ROWH} 14211288
+        set(k): {k + 1}
+    ]
+    canvasline(_): canvas SB_HEADW SB_BARH SB_HEADW {h - SB_FOOTH} 11842740
+    canvasline(_): canvas 0 gy w gy 11842740
+    # cells
+    set(k): 0
+    while(_): {k <= vr && top + k < SB_ROWS} [
+        set(c): 0
+        set(x): SB_HEADW
+        while(_): {x < w - PSB_THICK && left + c < SB_COLS} [
+            sb_col_width(colw): {left + c}
+            set(ci): {(top + k) * SB_COLS + left + c}
+            sb_cell(cell): ci
+            getf(text): cell "text"
+            getf(style): cell "style"
+            set(fill): {(style >> 27) & SBF_COLOR_MASK}
+            if(_): {fill > 0} [
+                canvasfill(_): canvas {x + 1} {gy + k * SB_ROWH + 1} {colw - 1} {SB_ROWH - 1} {fill - 1}
+            ]
+            if(_): {text != "" && (ci != index || editing != true)} [
+                sb_value(v): ci
+                sb_show_value(s): v
+                sb_is_number(isn): v
+                sb_is_err(ise): v
+                set(color): 0
+                if(_): ise [ set(color): 12592896 ]
+                set(ink): {(style >> 2) & SBF_COLOR_MASK}
+                if(_): {ink > 0} [ set(color): {ink - 1} ]
+                set(tx): {x + 4}
+                sbf_draw_text(_): tx {gy + k * SB_ROWH + 3} s color style isn colw
+            ]
+            add(x): x colw
+            set(c): {c + 1}
+        ]
+        set(k): {k + 1}
+    ]
+    # the current cell
+    if(_): {row >= top && col >= left} [
+        sb_col_offset(x): left col
+        add(x): x SB_HEADW
+        sb_col_width(colw): col
+        set(y): {gy + (row - top) * SB_ROWH}
+        if(_): {editing = true} [
+            set(buf): sb_buf?
+            canvasfill(_): canvas {x + 1} {y + 1} {colw - 1} {SB_ROWH - 1} 16777215
+            set(caret): sb_caret?
+            sbe_view(cv): buf caret {colw - 10}
+            at(shown): cv 0
+            at(bw): cv 1
+            sb_ui_text(_): {x + 4} {y + 3} shown 0
+            canvasfill(_): canvas {x + 5 + bw} {y + 3} 1 16 0
+        ]
+        canvasrect(_): canvas x y {colw + 1} {SB_ROWH + 1} 2192198
+        canvasrect(_): canvas {x + 1} {y + 1} {colw - 1} {SB_ROWH - 1} 2192198
+    ]
+    sb_sheet_bars_draw(_): w h
+    sbs_draw_tabs(_): w h
+    sb_draw_status(_): w h
+    sb_draw_dialog(_): w h
+    set(r): 0
+]
+
+# --- the sheet's scrollbars: rows on the right, columns along the bottom ------
+# A bar is [x y length first visible total]. Rows run to the used area and
+# a screen past it (or past the view); a drag keeps the total it began with.
+
+sb_sheet_vbar(r): [
+    sb_canvas_size(size):
+    at(w): size 0
+    at(h): size 1
+    set(gy): {SB_BARH + SB_ROWH}
+    sb_visible_rows(vr): h
+    set(top): sb_top?
+    set(mr): sb_maxrow?
+    set(total): {mr + 1 + vr}
+    if(_): {total < top + vr} [ set(total): {top + vr} ]
+    if(_): {total > SB_ROWS} [ set(total): SB_ROWS ]
+    set(bar): sb_bar?
+    if(_): {bar = "v"} [ set(total): sb_bar_total? ]
+    vec(r): ""
+    push(_): r {w - PSB_THICK}
+    push(_): r gy
+    push(_): r {h - SB_FOOTH - PSB_THICK - gy}
+    push(_): r top
+    push(_): r vr
+    push(_): r total
+]
+
+sb_sheet_hbar(r): [
+    sb_canvas_size(size):
+    at(w): size 0
+    at(h): size 1
+    sb_visible_cols(vc): w
+    set(left): sb_left?
+    vec(r): ""
+    push(_): r SB_HEADW
+    push(_): r {h - SB_FOOTH - PSB_THICK}
+    push(_): r {w - PSB_THICK - SB_HEADW}
+    push(_): r left
+    push(_): r vc
+    push(_): r SB_COLS
+]
+
+sb_sheet_bars_draw(r): w h [
+    set(r): 0
+    set(canvas): sb_canvas?
+    sb_sheet_vbar(v):
+    sb_bar_draw(_): canvas v true
+    sb_sheet_hbar(hb):
+    sb_bar_draw(_): canvas hb false
+    canvasfill(_): canvas {w - PSB_THICK} {h - SB_FOOTH - PSB_THICK} PSB_THICK PSB_THICK PSB_TRACK
+]
+
+sb_bar_draw(r): canvas b vertical [
+    at(x): b 0
+    at(y): b 1
+    at(len): b 2
+    at(first): b 3
+    at(vis): b 4
+    at(total): b 5
+    psb_draw(r): canvas x y len vertical first vis total
+]
+
+# where a press at px, py is on bar b: -1, 0 (the thumb), 1, or null
+sb_bar_hit(r): b vertical px py [
+    at(x): b 0
+    at(y): b 1
+    at(len): b 2
+    at(first): b 3
+    at(vis): b 4
+    at(total): b 5
+    psb_hit(r): x y len vertical first vis total px py
+]
+
+# a press on a bar (or between them): true, having paged or taken the thumb
+sb_sheet_bar_press(r): px py [
+    set(r): false
+    sb_sheet_vbar(v):
+    sb_bar_hit(hv): v true px py
+    sb_sheet_hbar(hb):
+    sb_bar_hit(hh): hb false px py
+    if(_): {hv != null} [
+        set(r): true
+        at(vr): v 4
+        set(top): sb_top?
+        if(_): {hv = 0} [
+            sb_bar_take(_): v true py "v"
+        ]
+        else(_): [
+            set(top): {top + hv * (vr - 1)}
+            if(_): {top < 0} [ set(top): 0 ]
+            if(_): {top > SB_ROWS - 1} [ set(top): {SB_ROWS - 1} ]
+            set(sb_top): top!
+        ]
+    ]
+    elif(_): {hh != null} [
+        set(r): true
+        at(vc): hb 4
+        set(left): sb_left?
+        if(_): {hh = 0} [
+            sb_bar_take(_): hb false px "h"
+        ]
+        else(_): [
+            set(left): {left + hh * (vc - 1)}
+            if(_): {left > SB_COLS - vc} [ set(left): {SB_COLS - vc} ]
+            if(_): {left < 0} [ set(left): 0 ]
+            set(sb_left): left!
+        ]
+    ]
+    else(_): [
+        # the corner between them
+        sb_canvas_size(size):
+        at(w): size 0
+        at(h): size 1
+        set(r): {px >= w - PSB_THICK && py >= h - SB_FOOTH - PSB_THICK && py < h - SB_FOOTH}
+    ]
+]
+
+# the thumb of bar b is taken at along (x or y), for which ("v", "h", "p")
+sb_bar_take(r): b vertical along which [
+    set(r): 0
+    at(x): b 0
+    at(y): b 1
+    at(len): b 2
+    at(first): b 3
+    at(vis): b 4
+    at(total): b 5
+    psb_thumb(t): len first vis total
+    at(start): t 0
+    set(origin): x
+    if(_): vertical [ set(origin): y ]
+    set(sb_bar): which!
+    set(sb_bar_grab): {along - origin - start}!
+    set(sb_bar_total): total!
+    set(sb_drag): false!
+]
+
+# the first unit when bar b's thumb is dragged to along
+sb_bar_first(r): b vertical along [
+    at(x): b 0
+    at(y): b 1
+    at(len): b 2
+    at(vis): b 4
+    at(total): b 5
+    set(origin): x
+    if(_): vertical [ set(origin): y ]
+    set(grab): sb_bar_grab?
+    psb_first_at(f): len vis total {along - origin - grab}
+    str_trunc(r): {f + 0.5}
+]
+
+# a thumb dragged to px, py; held: the button is still down
+sb_bar_move(r): px py held [
+    set(r): false
+    set(bar): sb_bar?
+    if(_): {bar = ""} [ return(r): r ]
+    if(_): {held = false} [
+        set(sb_bar): ""!
+        return(r): r
+    ]
+    set(r): true
+    if(_): {bar = "v"} [
+        sb_sheet_vbar(v):
+        sb_bar_first(top): v true py
+        set(sb_top): top!
+    ]
+    elif(_): {bar = "h"} [
+        sb_sheet_hbar(hb):
+        sb_bar_first(left): hb false px
+        set(sb_left): left!
+    ]
+$ifdef SB_PAD
+    elif(_): {bar = "p"} [
+        sb_pad_bar(pb):
+        sb_bar_first(top): pb true py
+        sb_pad_count(n):
+        if(_): {top > n - 1} [ set(top): {n - 1} ]
+        set(sb_ptop): top!
+        set(sb_ptopline): 0!
+        set(sb_pfollow): false!
+    ]
+$endif
+]
+
+sb_sheet_move(r): drow dcol [
+    set(row): sb_row?
+    set(col): sb_col?
+    set(row): {row + drow}
+    set(col): {col + dcol}
+    if(_): {row < 0} [ set(row): 0 ]
+    if(_): {col < 0} [ set(col): 0 ]
+    if(_): {row >= SB_ROWS} [ set(row): {SB_ROWS - 1} ]
+    if(_): {col >= SB_COLS} [ set(col): {SB_COLS - 1} ]
+    set(sb_row): row!
+    set(sb_col): col!
+    sb_reveal(_):
+    set(r): 0
+]
+
+sb_sheet_commit(r): [
+    set(editing): sb_edit?
+    if(_): {editing = true} [
+        set(buf): sb_buf?
+        set(row): sb_row?
+        set(col): sb_col?
+        sbm_mark(_):
+        sbm_put(_): row col buf
+        set(sb_edit): false!
+        set(sb_inbar): false!
+        set(sb_dirty): true!
+    ]
+    set(r): 0
+]
+
+sb_sheet_key(r): key [
+    set(r): 0
+    set(editing): sb_edit?
+    set(shift): sb_shift?
+    set(ctrl): sb_ctrl?
+    sb_canvas_size(size):
+    at(h): size 1
+    sb_visible_rows(vr): h
+    set(back): {shift = true}
+    set(inbar): sb_inbar?
+    if(_): {editing = true} [
+        if(_): {key = SB_KEY_ESC} [
+            set(sb_edit): false!
+            set(sb_inbar): false!
+        ]
+        elif(_): {key = SB_KEY_BACKSPACE} [ sbe_backspace(_): ]
+        elif(_): {key = SB_KEY_DELETE} [ sbe_delete(_): ]
+        elif(_): {key = SB_KEY_HOME} [ sbe_caret_move(_): "home" ]
+        elif(_): {key = SB_KEY_END} [ sbe_caret_move(_): "end" ]
+        elif(_): {key = SB_KEY_LEFT && inbar = true} [ sbe_caret_move(_): "left" ]
+        elif(_): {key = SB_KEY_RIGHT && inbar = true} [ sbe_caret_move(_): "right" ]
+        elif(_): {key = SB_KEY_ENTER || key = SB_KEY_KP_ENTER} [
+            sb_sheet_commit(_):
+            sbe_anchor(_): false
+            if(_): back [ sb_sheet_move(_): {0 - 1} 0 ] else(_): [ sb_sheet_move(_): 1 0 ]
+        ]
+        elif(_): {key = SB_KEY_TAB} [
+            sb_sheet_commit(_):
+            sbe_anchor(_): false
+            if(_): back [ sb_sheet_move(_): 0 {0 - 1} ] else(_): [ sb_sheet_move(_): 0 1 ]
+        ]
+        elif(_): {key = SB_KEY_UP} [
+            sb_sheet_commit(_):
+            sbe_anchor(_): false
+            sb_sheet_move(_): {0 - 1} 0
+        ]
+        elif(_): {key = SB_KEY_DOWN} [
+            sb_sheet_commit(_):
+            sbe_anchor(_): false
+            sb_sheet_move(_): 1 0
+        ]
+        elif(_): {key = SB_KEY_LEFT} [
+            sb_sheet_commit(_):
+            sbe_anchor(_): false
+            sb_sheet_move(_): 0 {0 - 1}
+        ]
+        elif(_): {key = SB_KEY_RIGHT} [
+            sb_sheet_commit(_):
+            sbe_anchor(_): false
+            sb_sheet_move(_): 0 1
+        ]
+        return(_): r
+    ]
+    set(row): sb_row?
+    set(col): sb_col?
+    # Shift with a move key grows the selection; a move without it ends it
+    set(nav): {key = SB_KEY_UP || key = SB_KEY_DOWN || key = SB_KEY_LEFT || key = SB_KEY_RIGHT || key = SB_KEY_PAGE_UP || key = SB_KEY_PAGE_DOWN || key = SB_KEY_HOME || key = SB_KEY_END}
+    if(_): nav [ sbe_anchor(_): shift ]
+    if(_): {key = SB_KEY_TAB || key = SB_KEY_ENTER || key = SB_KEY_KP_ENTER} [ sbe_anchor(_): false ]
+    if(_): {key = SB_KEY_UP} [ sb_sheet_move(_): {0 - 1} 0 ]
+    elif(_): {key = SB_KEY_DOWN || key = SB_KEY_ENTER || key = SB_KEY_KP_ENTER} [
+        if(_): {back && key != SB_KEY_DOWN} [ sb_sheet_move(_): {0 - 1} 0 ] else(_): [ sb_sheet_move(_): 1 0 ]
+    ]
+    elif(_): {key = SB_KEY_LEFT} [ sb_sheet_move(_): 0 {0 - 1} ]
+    elif(_): {key = SB_KEY_RIGHT} [ sb_sheet_move(_): 0 1 ]
+    elif(_): {key = SB_KEY_TAB} [
+        if(_): back [ sb_sheet_move(_): 0 {0 - 1} ] else(_): [ sb_sheet_move(_): 0 1 ]
+    ]
+    elif(_): {key = SB_KEY_PAGE_UP} [ sb_sheet_move(_): {0 - vr} 0 ]
+    elif(_): {key = SB_KEY_PAGE_DOWN} [ sb_sheet_move(_): vr 0 ]
+    elif(_): {key = SB_KEY_HOME && ctrl = true} [ sb_sheet_move(_): {0 - row} {0 - col} ]
+    elif(_): {key = SB_KEY_HOME} [ sb_sheet_move(_): 0 {0 - col} ]
+    elif(_): {key = SB_KEY_END && ctrl = true} [
+        set(mr): sb_maxrow?
+        set(mc): sb_maxcol?
+        if(_): {mr < 0} [ set(mr): 0 ]
+        if(_): {mc < 0} [ set(mc): 0 ]
+        sb_sheet_move(_): {mr - row} {mc - col}
+    ]
+    elif(_): {key = SB_KEY_F2} [ sbe_begin(_): true ]
+    elif(_): {key = SB_KEY_DELETE} [ sbe_clear(_): ]
+    elif(_): {key = SB_KEY_BACKSPACE} [
+        set(sb_buf): ""!
+        set(sb_caret): 0!
+        set(sb_inbar): false!
+        set(sb_edit): true!
+    ]
+]
+
+sb_sheet_char(r): s [
+    set(editing): sb_edit?
+    if(_): {editing = true} [ sbe_insert(_): s ]
+    else(_): [
+        # typing over a cell replaces it; arrows then move on
+        set(sb_buf): s!
+        len(sl): s
+        set(sb_caret): sl!
+        set(sb_inbar): false!
+        set(sb_edit): true!
+    ]
+    set(r): 0
+]
+
+sb_sheet_click(r): x y double [
+    set(r): 0
+    set(sb_resize_col): -1!
+    set(top): sb_top?
+    set(left): sb_left?
+    set(gy): {SB_BARH + SB_ROWH}
+    if(_): {y < SB_BARH && x >= 64} [
+        sbe_bar_click(_): x
+        return(_): r
+    ]
+    sb_canvas_size(csz):
+    at(ch): csz 1
+    if(_): {y >= ch - SB_FOOTH && y < ch - SB_STATUSH} [
+        sbs_tab_click(_): x double
+        return(_): r
+    ]
+    if(_): {y >= ch - SB_FOOTH} [ return(_): r ]
+    sb_sheet_bar_press(onbar): x y
+    if(_): onbar [ return(_): r ]
+    if(_): {x < SB_HEADW || y < SB_BARH} [ return(_): r ]
+    sb_col_at(col): x left
+    sb_header_divider(divider): x y
+    if(_): {divider >= 0} [ set(col): divider ]
+    str_trunc(k): {(y - gy) / SB_ROWH}
+    set(row): {top + k}
+    if(_): {row >= SB_ROWS || col >= SB_COLS} [ return(_): r ]
+    sb_sheet_commit(_):
+    if(_): {y < gy} [
+        if(_): {double = false} [
+            sb_col_width(width): col
+            set(sb_resize_col): col!
+            set(sb_resize_x): x!
+            set(sb_resize_width): width!
+        ]
+        set(last): sb_maxrow?
+        if(_): {last < 0} [ set(last): 0 ]
+        set(sb_col): col!
+        set(sb_row): 0!
+        set(sb_acol): col!
+        set(sb_arow): last!
+        set(sb_drag): false!
+        return(r): r
+    ]
+    set(shift): sb_shift?
+    sbe_anchor(_): shift
+    set(sb_row): row!
+    set(sb_col): col!
+    sb_reveal(_):
+    # a drag from here selects; Shift+click keeps its own anchor
+    set(sb_drag): true!
+    if(_): {shift = true} [
+        set(ar): sb_arow?
+        set(ac): sb_acol?
+        set(sb_drag_row): ar!
+        set(sb_drag_col): ac!
+    ]
+    else(_): [
+        set(sb_drag_row): row!
+        set(sb_drag_col): col!
+    ]
+    if(_): double [
+        set(sb_drag): false!
+        sbe_begin(_): true
+    ]
+]
+
+# The mouse moved over the sheet; held: the left button is down. A drag
+# from a cell selects the cells from it to the one under the mouse (past
+# the edges it scrolls).
+sb_sheet_drag(r): x y held [
+    set(r): false
+    set(drag): sb_drag?
+    if(_): {drag != true} [ return(_): r ]
+    if(_): {held = false} [
+        set(sb_drag): false!
+        return(_): r
+    ]
+    set(editing): sb_edit?
+    if(_): {editing = true} [ return(_): r ]
+    set(top): sb_top?
+    set(left): sb_left?
+    set(gy): {SB_BARH + SB_ROWH}
+    sb_col_at(col): x left
+    str_trunc(k): {(y - gy) / SB_ROWH}
+    if(_): {y < gy} [ set(k): -1 ]
+    set(row): {top + k}
+    if(_): {row < 0} [ set(row): 0 ]
+    if(_): {col < 0} [ set(col): 0 ]
+    if(_): {row > SB_ROWS - 1} [ set(row): {SB_ROWS - 1} ]
+    if(_): {col > SB_COLS - 1} [ set(col): {SB_COLS - 1} ]
+    set(cr): sb_row?
+    set(cc): sb_col?
+    if(_): {row = cr && col = cc} [ return(_): r ]
+    set(ar): sb_drag_row?
+    set(ac): sb_drag_col?
+    set(sb_arow): ar!
+    set(sb_acol): ac!
+    set(sb_row): row!
+    set(sb_col): col!
+    sb_reveal(_):
+    set(r): true
+]
+
+# Returns true when a header drag changes a column's width.
+sb_resize_move(r): col x held [
+    set(r): false
+    if(_): {held = false} [ set(sb_resize_col): -1! return(r): r ]
+    set(origin): sb_resize_x?
+    set(original): sb_resize_width?
+    set(width): {original + x - origin}
+    if(_): {width < 32} [ set(width): 32 ]
+    if(_): {width > 768} [ set(width): 768 ]
+    sb_widths(widths):
+    btget(old): widths col SB_COLW
+    if(_): {old != width} [
+        btput(_): widths col width
+        set(r): true
+    ]
+]
+
+# the "motion" event: a drag over the sheet
+sbmotion(r): x y held [
+    set(r): 0
+    set(col): sb_resize_col?
+    if(_): {col >= 0} [
+        uilock(_):
+        sb_resize_move(moved): col x held
+        if(_): moved [ sb_redraw(_): ]
+        uiunlock(_):
+        return(r): 0
+    ]
+    set(bar): sb_bar?
+    if(_): {bar != ""} [
+        uilock(_):
+        sb_bar_move(moved): x y held
+        if(_): moved [ sb_redraw(_): ]
+        uiunlock(_):
+        return(_): r
+    ]
+$ifdef SB_PAD
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [
+        if(_): {held && (x != -1 || y != -1)} [
+            uilock(_):
+            set(dialog): sb_dialog?
+            if(_): {dialog = ""} [
+                sb_pad_drag(moved): x y
+                if(_): moved [ sb_redraw(_): ]
+            ]
+            uiunlock(_):
+        ]
+        return(r): r
+    ]
+$endif
+    set(drag): sb_drag?
+    if(_): {drag != true} [ return(_): r ]
+    uilock(_):
+    set(dialog): sb_dialog?
+    set(mode): sb_mode?
+    if(_): {dialog = "" && mode != "pad"} [
+        sb_sheet_drag(moved): x y held
+        if(_): moved [ sb_redraw(_): ]
+    ]
+    else(_): [ set(sb_drag): false! ]
+    uiunlock(_):
+]
+
+sb_sheet_wheel(r): direction [
+    set(top): sb_top?
+    set(top): {top - direction * 3}
+    if(_): {top < 0} [ set(top): 0 ]
+    if(_): {top > SB_ROWS - 1} [ set(top): {SB_ROWS - 1} ]
+    set(sb_top): top!
+    set(r): 0
+]
+
+# --- the GUI: events ----------------------------------------------------------
+
+sb_redraw(r): [
+$ifdef SB_PAD
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [ sb_pad_draw(r): ] else(_): [ sb_sheet_draw(r): ]
+$else
+    sb_sheet_draw(r):
+$endif
+]
+
+sbkey(r): key [
+    uilock(_):
+    sb_modifier(mod): key true
+    if(_): {mod = false} [
+        set(sb_pfollow): true!
+        set(dialog): sb_dialog?
+$ifdef SB_PAD
+        set(mode): sb_mode?
+$endif
+        if(_): {dialog != ""} [ sb_dialog_key(_): key ]
+        else(_): [
+            sb_common_key(used): key
+            if(_): {used = false} [
+$ifdef SB_PAD
+                if(_): {mode = "pad"} [ sb_pad_key_gui(_): key ] else(_): [ sb_sheet_key(_): key ]
+$else
+                sb_sheet_key(_): key
+$endif
+            ]
+        ]
+        sb_redraw(_):
+    ]
+    uiunlock(_):
+    set(r): 0
+]
+
+sbkeyup(r): key [
+    sb_modifier(_): key false
+    set(r): 0
+]
+
+sbchar(r): cp [
+    uilock(_):
+    set(skip): sb_skipchar?
+    if(_): {skip = true} [
+        set(sb_skipchar): false!
+        uiunlock(_):
+        set(r): 0
+        return(_): r
+    ]
+    set(ctrl): sb_ctrl?
+    set(alt): sb_alt?
+    if(_): {ctrl != true || alt = true} [
+        set(sb_pfollow): true!
+        sb_utf8(s): cp
+        set(dialog): sb_dialog?
+$ifdef SB_PAD
+        set(mode): sb_mode?
+$endif
+        if(_): {dialog != ""} [ sb_dialog_char(_): s ]
+$ifdef SB_PAD
+        elif(_): {mode = "pad"} [ sb_pad_char(_): s ]
+$endif
+        else(_): [ sb_sheet_char(_): s ]
+        sb_redraw(_):
+    ]
+    uiunlock(_):
+    set(r): 0
+]
+
+sbclick(r): x y double [
+    uilock(_):
+    set(dialog): sb_dialog?
+$ifdef SB_PAD
+    set(mode): sb_mode?
+$endif
+    if(_): {dialog = "help"} [ set(sb_dialog): ""! ]
+    elif(_): {dialog = ""} [
+        set(sb_pfollow): true!
+$ifdef SB_PAD
+        if(_): {mode = "pad"} [
+            if(_): {double = false} [ sb_pad_click(_): x y ]
+        ]
+        else(_): [ sb_sheet_click(_): x y double ]
+$else
+        sb_sheet_click(_): x y double
+$endif
+        sb_redraw(_):
+    ]
+    uiunlock(_):
+    set(r): 0
+]
+
+# A right click: on a sheet's tab, it asks to delete that sheet.
+sbrclick(r): x y [
+    set(r): 0
+    uilock(_):
+    set(dialog): sb_dialog?
+    set(mode): sb_mode?
+    sb_canvas_size(csz):
+    at(ch): csz 1
+    if(_): {dialog = "" && mode != "pad" && y >= ch - SB_FOOTH && y < ch - SB_STATUSH} [
+        sbs_tab_at(i): x
+        if(_): {i >= 0} [
+            sb_sheet_commit(_):
+            sbsheetswitch(_): i
+            sbs_ask_delete(_):
+        ]
+        sb_redraw(_):
+    ]
+    uiunlock(_):
+]
+
+sbwheel(r): direction [
+    uilock(_):
+$ifdef SB_PAD
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [ sb_pad_wheel(_): direction ]
+    else(_): [ sb_sheet_wheel(_): direction ]
+$else
+    sb_sheet_wheel(_): direction
+$endif
+    sb_redraw(_):
+    uiunlock(_):
+    set(r): 0
+]
+
+sbtool(r): button [
+    uilock(_):
+    set(buttons): sb_buttons?
+    len(n): buttons
+    set(action): ""
+    set(i): 0
+    while(_): {i < n} [
+        at(entry): buttons i
+        at(handle): entry 0
+        if(_): {handle = button} [ at(action): entry 1 ]
+        set(i): {i + 1}
+    ]
+    set(dialog): sb_dialog?
+    if(_): {dialog = ""} [
+        set(mode): sb_mode?
+        if(_): {mode != "pad"} [ sb_sheet_commit(_): ]
+        if(_): {action = "new" || action = "open" || action = "save" || action = "saveas" || action = "pick-open" || action = "pick-save" || action = "pick-saveas" || action = "print"} [ sb_action(_): action ]
+        elif(_): {action = "help"} [ sb_help(_): ]
+        elif(_): {action = "sum"} [ sbe_autosum(_): ]
+        elif(_): {action = "sort-az" || action = "sort-za"} [
+            sbe_sort_column(_): {action = "sort-az"}
+        ]
+        elif(_): {action = "bold" || action = "italic" || action = "clear" || action = "clone"} [ sbf_apply(_): action 0 ]
+        elif(_): {action = "fill" || action = "ink"} [
+            uiunlock(_):
+            sbf_choose(r): action button
+            return(r): r
+        ]
+$ifdef SB_PAD
+        elif(_): {mode = "pad"} [ sb_pad_tool(_): action ]
+$endif
+    ]
+$ifdef SB_PAD
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [ sb_pad_tool_labels(_): ]
+$endif
+    sb_redraw(_):
+    uiunlock(_):
+    set(r): 0
+]
+
+sbfocus(r): focused [
+$ifdef SB_PAD
+    set(sb_pdrag): false!
+$endif
+    set(sb_resize_col): -1!
+    set(sb_shift): false!
+    set(sb_ctrl): false!
+    set(sb_alt): false!
+    set(r): 0
+]
+
+sb_add_button(r): bar glyph hint action [
+    button(r): bar glyph
+    buttonhint(_): r hint
+    on(_): r "click" "sb_app_tool"
+    set(buttons): sb_buttons?
+    vec(entry): ""
+    push(_): entry r
+    push(_): entry action
+    push(_): buttons entry
+]
+
+# Builds the toolbar and the canvas of window for mode ("sheet" or
+# "pad"); returns the canvas.
+sbinitialize(canvas): window mode [
+    sbsetup(_):
+    sbbuild(canvas): window mode
+]
+
+# sbinitialize after sbsetup (or sbstate) has run.
+sbbuild(canvas): window mode [
+    set(sb_window): window!
+    set(sb_mode): mode!
+    sb_find_ui_font(ui):
+    set(sb_uifont): ui!
+    toolbar(menu_bar): window
+    setmovable(_): menu_bar false
+    sb_recent_app(app):
+    recentfiles(recent): app
+    filemenuitems(items): recent
+    toolmenu(fm): menu_bar "FILE" items
+    on(_): fm "select" "sb_app_menu"
+    set(sb_filemenu): fm!
+$ifdef SB_PAD
+    if(_): {mode = "pad"} [
+        toolmenu(tm): menu_bar "TOOLS" "[x] File toolbar|[x] Text toolbar"
+    ]
+    else(_): [
+        toolmenu(tm): menu_bar "TOOLS" "[x] File toolbar|[x] Spreadsheet toolbar"
+    ]
+$else
+    toolmenu(tm): menu_bar "TOOLS" "[x] File toolbar|[x] Spreadsheet toolbar"
+$endif
+    on(_): tm "select" "sb_app_tools"
+    set(sb_tools_menu): tm!
+    toolbar(file_bar): window
+    set(sb_file_toolbar): file_bar!
+    set(sb_file_toolbar_visible): true!
+    sb_add_button(_): file_bar "N" "New" "new"
+    # Open and Save carry their pictures; the three open Petersburg's
+    # file dialog (Ctrl+O and Ctrl+S keep the prompt in the window)
+    sb_add_button(ob): file_bar "O" "Open" "pick-open"
+    buttonicon(_): ob "folder"
+    sb_add_button(sv): file_bar "S" "Save" "pick-save"
+    buttonicon(_): sv "disk"
+    sb_add_button(_): file_bar "A" "Save As" "pick-saveas"
+    sb_add_button(print_button): file_bar "P" "Print preview" "print"
+    buttonicon(_): print_button "printer"
+    toolbar(bar): window
+    set(sb_toolbar): bar!
+    set(sb_toolbar_visible): true!
+$ifdef SB_PAD
+    if(_): {mode = "pad"} [
+        sb_pad_toolbar(_): bar
+        button(_): bar "|"
+    ]
+    else(_): [ sb_sheet_new(_): ]
+$else
+    sb_sheet_new(_):
+$endif
+    if(_): {mode != "pad"} [
+        # An older Petersburg runtime treats an unknown built-in icon as
+        # a filename. Keep the toolbar usable with its text labels.
+        sbf_fonts(fonts):
+        set(sb_cell_fonts): fonts!
+        sb_add_button(sum): bar "SUM" "AutoSum" "sum"
+        try(_): "buttonicon" sum "sigma"
+        sb_add_button(az): bar "AZ" "Sort A-Z by selected column" "sort-az"
+        try(_): "buttonicon" az "sort-az"
+        sb_add_button(za): bar "ZA" "Sort Z-A by selected column" "sort-za"
+        try(_): "buttonicon" za "sort-za"
+        button(_): bar "|"
+        sb_add_button(bold): bar "B" "Bold" "bold"
+        try(_): "buttonicon" bold "cell-bold"
+        sb_add_button(italic): bar "I" "Italic" "italic"
+        try(_): "buttonicon" italic "cell-italic"
+        sb_add_button(fill): bar "Fill" "Cell fill color" "fill"
+        try(_): "buttonicon" fill "cell-fill"
+        sb_add_button(ink): bar "A" "Cell font color" "ink"
+        try(_): "buttonicon" ink "font-color:0048ad"
+        sb_add_button(clear): bar "Clear format" "Clear selected cell formatting" "clear"
+        try(_): "buttonicon" clear "cell-clear-format"
+        sb_add_button(clone): bar "Clone format" "Apply the last cell format" "clone"
+        try(_): "buttonicon" clone "cell-clone-format"
+        button(_): bar "|"
+    ]
+    sb_add_button(_): bar "?" "Help" "help"
+    canvas(canvas): window
+    set(sb_canvas): canvas!
+    pack(_): canvas true
+$ifdef SB_PAD
+    if(_): {mode = "pad"} [ sb_pad_tool_labels(_): ]
+$endif
+    sb_redraw(_):
+]
+
+# `ussr src/siberia/siberia.su` runs the spreadsheet and
+# `ussr src/novosibirsk/novosibirsk.su` the pad: the started file defines
+# SB_APP for the window callbacks and sb_app_main. Scripts that $include
+# siberia.su (the tests) keep their own init.
+$ifdef __MAIN__
+$define SB_APP 1
+$endif
+$ifdef SB_APP
+sb_app_tool(result): button [
+    sbtool(_): button
+]
+
+sb_app_menu(result): menu index [
+    sbmenu(_): index
+]
+
+sb_app_tools(result): menu index [
+    set(result): 0
+    if(_): {index = 0} [
+        set(visible): sb_file_toolbar_visible?
+        set(sb_file_toolbar_visible): {visible != true}!
+        setvisible(_): sb_file_toolbar? {visible != true}
+    ]
+    elif(_): {index = 1} [
+        set(visible): sb_toolbar_visible?
+        set(sb_toolbar_visible): {visible != true}!
+        setvisible(_): sb_toolbar? {visible != true}
+    ]
+    sb_tools_refresh(_):
+]
+
+sb_tools_refresh(r): [
+    set(file_mark): "[ ] "
+    set(app_mark): "[ ] "
+    set(file_visible): sb_file_toolbar_visible?
+    set(app_visible): sb_toolbar_visible?
+    if(_): file_visible [ set(file_mark): "[x] " ]
+    if(_): app_visible [ set(app_mark): "[x] " ]
+    concat(file_item): file_mark "File toolbar"
+    set(mode): sb_mode?
+    if(_): {mode = "pad"} [ concat(app_item): app_mark "Text toolbar" ]
+    else(_): [ concat(app_item): app_mark "Spreadsheet toolbar" ]
+    concat(items): file_item "|" app_item
+    setitems(_): sb_tools_menu? items
+    set(r): 0
+]
+
+sb_app_motion(result): canvas x y [
+    mouseheld(held): canvas
+    set(mode): sb_mode?
+    if(_): {mode != "pad"} [
+        sb_header_divider(divider): x y
+        set(cursor): "normal"
+        set(resizing): sb_resize_col?
+        if(_): {divider >= 0 || (held = 1 && resizing >= 0 && x >= 0)} [ set(cursor): "hresize" ]
+        try(_): "canvascursor" canvas cursor
+    ]
+    sbmotion(_): x y {held = 1}
+]
+
+$ifdef SB_PAD
+sb_app_release(result): canvas x y [
+    uilock(_):
+    set(dialog): sb_dialog?
+    set(bar): sb_bar?
+    if(_): {bar != ""} [ sb_bar_move(_): x y false ]
+    elif(_): {dialog = ""} [
+        sb_pad_drag(moved): x y
+        if(_): moved [ sb_redraw(_): ]
+    ]
+    set(sb_pdrag): false!
+    uiunlock(_):
+    set(result): 0
+]
+$endif
+
+sb_app_pointer(result): canvas x y [
+    sbclick(_): x y false
+]
+
+sb_app_double(result): canvas x y [
+    sbclick(_): x y true
+]
+
+sb_app_rclick(result): canvas x y [
+    sbrclick(_): x y
+]
+
+sb_app_wheel(result): canvas x y direction [
+    sbwheel(_): direction
+]
+
+sb_app_key(result): window key [
+    sbkey(_): key
+]
+
+sb_app_keyup(result): window key [
+    sbkeyup(_): key
+]
+
+sb_app_char(result): window cp [
+    sbchar(_): cp
+]
+
+sb_app_focus(result): window focused [
+    sbfocus(_): focused
+]
+
+# Redraws when the window changes size.
+sb_app_tick(result): window [
+    set(result): 0
+    set(last): ""
+    set(go): true
+    getenv(os): "OS"
+    while(_): go [
+        if(_): {os = "Moscow"} [
+            petersburg_poll_events(_):
+            sleep(_): 20
+        ]
+        else(_): [ sleep(_): 500 ]
+        alive(go): window
+        if(_): go [
+            set(canvas): sb_canvas?
+            getwidth(w): canvas
+            getheight(h): canvas
+            str_from_int(ws): w
+            str_from_int(hs): h
+            concat(now): ws "x" hs
+            if(_): {now != last} [
+                set(last): now
+                uilock(_):
+                sb_redraw(_):
+                uiunlock(_):
+            ]
+        ]
+    ]
+]
+
+# Runs the window for mode ("sheet" or "pad") on the file named by the
+# arguments, if any; usage is printed when they are wrong.
+sb_app_main(result): mode title usage arg_count arg_values [
+    set(result): 0
+    set(file): ""
+    set(bad): false
+    set(i): 0
+    while(_): {i < arg_count} [
+        at(a): arg_values i
+        sb_starts(opt): a "-"
+        if(_): {opt || file != ""} [ set(bad): true ] else(_): [ set(file): a ]
+        set(i): {i + 1}
+    ]
+    if(_): bad [
+        print(_): usage
+        set(result): 2
+        return(_): result
+    ]
+    createwindow(window): title SB_WIDTH SB_HEIGHT
+    sbinitialize(canvas): window mode
+    if(_): {file != ""} [
+        file_exists(e): file
+        if(_): e [ sb_open(_): file ]
+        else(_): [
+            set(sb_path): file!
+            sb_basename(base): file
+            concat(msg): "New file " base
+            sb_status(_): msg
+        ]
+    ]
+    on(_): canvas "pointer" "sb_app_pointer"
+    on(_): canvas "motion" "sb_app_motion"
+$ifdef SB_PAD
+    if(_): {mode = "pad"} [ on(_): canvas "release" "sb_app_release" ]
+$endif
+    on(_): canvas "menu" "sb_app_rclick"
+    on(_): canvas "double" "sb_app_double"
+    on(_): canvas "wheel" "sb_app_wheel"
+    on(_): window "key" "sb_app_key"
+    on(_): window "keyup" "sb_app_keyup"
+    on(_): window "char" "sb_app_char"
+    on(_): window "focus" "sb_app_focus"
+    on(_): window "close" "sb_quit"
+    show(_): window
+    run(_):
+    sleep(_): 150
+    uilock(_):
+    sb_redraw(_):
+    uiunlock(_):
+    sb_app_tick(_): window
+]
+$endif
+
+$ifdef __MAIN__
+init(result): arg_count arg_values [
+    vec(_sba_args): ""
+    set(_sba_i): 0
+    while(_): {_sba_i < arg_count} [
+        at(_sba_a): arg_values _sba_i
+        push(_): _sba_args _sba_a
+        set(_sba_i): {_sba_i + 1}
+    ]
+    sbm_cli(result): _sba_args
+    if(_): {result >= 0} [ return(_): result ]
+    sb_app_main(result): "sheet" "Siberia" "usage: ussr siberia.su [file.fods|file.csv] | --eval FILE CELL... | --convert IN OUT" arg_count arg_values
+]
+$endif

@@ -1,0 +1,400 @@
+# Siberia editing GUI test (src/siberia/edit.su). Needs a GLFW-enabled
+# ussr and a display; the window is never shown. Run from the repository
+# root:
+#     ussr tests/gui/siberia_edit_test.su
+# Shift+arrow selections, their Sum/Average/Count, copy, cut and paste
+# (formulas move), AutoSum from the toolbar and Alt+=, editing in the
+# formula bar with a caret, and the help box, all through Petersburg's
+# input path. Prints PASS or FAIL per check.
+$include "../../src/siberia/siberia.su"
+
+check(r): label got want [
+    if(_): {got = want} [
+        concat(line): "PASS " label
+        print(_): line
+    ]
+    else(_): [
+        concat(line): "FAIL " label
+        print(_): line
+        print(_): got
+        print(_): want
+    ]
+    set(r): 0
+]
+
+settle(r): [
+    sleep(_): 40
+    uiidle(idle):
+    set(tries): 0
+    while(_): {idle = false && tries < 300} [
+        sleep(_): 10
+        uiidle(idle):
+        set(tries): {tries + 1}
+    ]
+    sleep(_): 20
+    set(r): 0
+]
+
+key(r): code [
+    set(w): sb_window?
+    inject(_): w "key" code 0 0
+    settle(_):
+    set(r): 0
+]
+
+keyup(r): code [
+    set(w): sb_window?
+    inject(_): w "keyup" code 0 0
+    settle(_):
+    set(r): 0
+]
+
+ctrl(r): code [
+    key(_): 341
+    key(_): code
+    keyup(_): 341
+    set(r): 0
+]
+
+# Types text through "char" events, one code point each.
+typed(r): text [
+    set(w): sb_window?
+    vec(cps): ""
+    len(n): text
+    set(i): 0
+    while(_): {i < n} [
+        utf8_next(j): text i
+        byte(b): text i
+        set(cp): b
+        if(_): {j - i = 2} [
+            byte(b2): text {i + 1}
+            set(cp): {((b & 31) << 6) | (b2 & 63)}
+        ]
+        inject(_): w "char" cp 0 0
+        set(i): j
+    ]
+    settle(_):
+    set(r): 0
+]
+
+tool(r): action [
+    set(buttons): sb_buttons?
+    len(n): buttons
+    set(i): 0
+    while(_): {i < n} [
+        at(entry): buttons i
+        at(a): entry 1
+        if(_): {a = action} [
+            at(h): entry 0
+            inject(_): h "click" 0 0 0
+        ]
+        set(i): {i + 1}
+    ]
+    settle(_):
+    set(r): 0
+]
+
+test_tool(result): button [
+    sbtool(_): button
+]
+
+test_pointer(result): canvas x y [
+    sbclick(_): x y false
+]
+
+test_double(result): canvas x y [
+    sbclick(_): x y true
+]
+
+test_key(result): window k [
+    sbkey(_): k
+]
+
+test_keyup(result): window k [
+    sbkeyup(_): k
+]
+
+test_char(result): window cp [
+    sbchar(_): cp
+]
+
+listen(r): window canvas [
+    on(_): canvas "pointer" "test_pointer"
+    on(_): canvas "double" "test_double"
+    on(_): window "key" "test_key"
+    on(_): window "keyup" "test_keyup"
+    on(_): window "char" "test_char"
+    set(buttons): sb_buttons?
+    len(n): buttons
+    set(i): 0
+    while(_): {i < n} [
+        at(entry): buttons i
+        at(h): entry 0
+        on(_): h "click" "test_tool"
+        set(i): {i + 1}
+    ]
+    set(r): 0
+]
+
+shifted(r): code [
+    key(_): 340
+    key(_): code
+    keyup(_): 340
+    set(r): 0
+]
+
+init(result): arg_count arg_values [
+    # the recent-file lists go to a scratch HOME, not the user's
+    getcwd(_home_cwd):
+    concat(_home_dir): _home_cwd "/tests/gui/home_tmp"
+    make_dir(_): _home_dir
+    setenv(_): "HOME" _home_dir
+    sbsetup(_):
+    createwindow(window): "Siberia edit test" SB_WIDTH SB_HEIGHT
+    sbbuild(canvas): window "sheet"
+    listen(_): window canvas
+    run(_):
+    settle(_):
+    typed(_): "1"
+    key(_): SB_KEY_ENTER
+    typed(_): "2"
+    key(_): SB_KEY_ENTER
+    typed(_): "3"
+    key(_): SB_KEY_ENTER
+    # --- a selection with the keyboard
+    key(_): 341
+    key(_): SB_KEY_HOME
+    keyup(_): 341
+    shifted(_): SB_KEY_DOWN
+    shifted(_): SB_KEY_DOWN
+    sbe_bounds(b):
+    encode(bs): b
+    check(_): "Shift+Down twice selects A1:A3" bs "[0,0,2,0]"
+    sbe_stats(st):
+    check(_): "the status bar sums the selection" st "Sum: 6    Average: 2    Count: 3"
+    # --- copy and paste
+    ctrl(_): 67
+    key(_): SB_KEY_RIGHT
+    set(ar): sb_arow?
+    check(_): "a plain arrow ends the selection" ar -1
+    key(_): SB_KEY_UP
+    key(_): SB_KEY_UP
+    ctrl(_): 86
+    sbget(b1): "B1"
+    sbget(b3): "B3"
+    check(_): "paste puts the copied cells" {b1 = "1" && b3 = "3"} true
+    # a formula moves its references
+    key(_): 341
+    key(_): SB_KEY_HOME
+    keyup(_): 341
+    key(_): SB_KEY_RIGHT
+    key(_): SB_KEY_RIGHT
+    typed(_): "=A1*10"
+    key(_): SB_KEY_ENTER
+    key(_): SB_KEY_UP
+    ctrl(_): 67
+    key(_): SB_KEY_DOWN
+    ctrl(_): 86
+    sbget(c2): "C2"
+    check(_): "a pasted formula follows its new place" c2 "=A2*10"
+    # --- a selection with the mouse: press on a cell, drag to another
+    set(sb_top): 0!
+    set(sb_left): 0!
+    set(gy): {SB_BARH + SB_ROWH}
+    set(xa): {SB_HEADW + 40}
+    set(xb): {SB_HEADW + SB_COLW + 40}
+    set(xc): {SB_HEADW + SB_COLW * 2 + 40}
+    set(y1): {gy + 10}
+    set(y2): {gy + SB_ROWH + 10}
+    set(y3): {gy + SB_ROWH * 2 + 10}
+    sbclick(_): xa y1 false
+    sbmotion(_): xb y3 true
+    sbe_bounds(b):
+    encode(bs): b
+    check(_): "a drag from A1 to B3 selects A1:B3" bs "[0,0,2,1]"
+    sbmotion(_): xa y2 true
+    sbe_bounds(b):
+    encode(bs): b
+    check(_): "dragging back shrinks it to A1:A2" bs "[0,0,1,0]"
+    sbmotion(_): xc y3 false
+    set(drag): sb_drag?
+    sbe_bounds(b):
+    encode(bs): b
+    check(_): "letting go ends the drag, the selection stays" {drag = false && bs = "[0,0,1,0]"} true
+    sbmotion(_): xc y3 true
+    sbe_bounds(b):
+    encode(bs): b
+    check(_): "a move after letting go selects nothing more" bs "[0,0,1,0]"
+    # Shift+click then a drag keeps the first cell as the anchor
+    sbclick(_): xa y1 false
+    set(sb_shift): true!
+    sbclick(_): xb y2 false
+    set(sb_shift): false!
+    sbmotion(_): xc y3 true
+    sbe_bounds(b):
+    encode(bs): b
+    check(_): "Shift+click and a drag select from the first cell" bs "[0,0,2,2]"
+    # above the grid the drag stops at the first row
+    sbclick(_): xb y3 false
+    sbmotion(_): xb 0 true
+    sbe_bounds(b):
+    encode(bs): b
+    check(_): "a drag above the grid stops at row 1" bs "[0,1,2,1]"
+    sbmotion(_): xb 0 false
+    set(cv): sb_canvas?
+    mouseheld(mh): cv
+    check(_): "mouseheld is 0 with no button down" mh 0
+    key(_): SB_KEY_DOWN
+    sbshow(c2v): "C2"
+    check(_): "and computes there" c2v "20"
+    # --- AutoSum of the numbers above
+    key(_): 341
+    key(_): SB_KEY_HOME
+    keyup(_): 341
+    key(_): SB_KEY_DOWN
+    key(_): SB_KEY_DOWN
+    key(_): SB_KEY_DOWN
+    tool(_): "sum"
+    sbget(a4): "A4"
+    check(_): "the SUM button sums the column above" a4 "=SUM(A1:A3)"
+    sbshow(a4v): "A4"
+    check(_): "to 6" a4v "6"
+    # --- Alt+= under a selection
+    key(_): SB_KEY_RIGHT
+    key(_): SB_KEY_UP
+    key(_): SB_KEY_UP
+    key(_): SB_KEY_UP
+    shifted(_): SB_KEY_DOWN
+    shifted(_): SB_KEY_DOWN
+    key(_): 342
+    key(_): 61
+    typed(_): "="
+    keyup(_): 342
+    sbget(b4): "B4"
+    check(_): "Alt+= puts a SUM under the selection" b4 "=SUM(B1:B3)"
+    set(editing): sb_edit?
+    check(_): "the '=' of Alt+= is not typed" editing false
+    # --- cut and undo
+    ctrl(_): 88
+    sbget(b2): "B2"
+    check(_): "cut empties the selection" b2 ""
+    ctrl(_): 90
+    sbget(b2): "B2"
+    check(_): "undo brings it back" b2 "2"
+    # --- Delete clears a selection
+    shifted(_): SB_KEY_UP
+    key(_): SB_KEY_DELETE
+    sbget(b1): "B1"
+    sbget(b2): "B2"
+    check(_): "Delete clears every selected cell" {b1 = "" && b2 = ""} true
+    ctrl(_): 90
+    # --- the formula bar
+    key(_): 341
+    key(_): SB_KEY_HOME
+    keyup(_): 341
+    key(_): SB_KEY_RIGHT
+    key(_): SB_KEY_RIGHT
+    inject(_): canvas "pointer" 300 10 0
+    settle(_):
+    set(editing): sb_edit?
+    set(inbar): sb_inbar?
+    check(_): "a click on the formula bar edits the cell there" {editing = true && inbar = true} true
+    key(_): SB_KEY_HOME
+    key(_): SB_KEY_RIGHT
+    typed(_): "("
+    key(_): SB_KEY_END
+    typed(_): "+1)"
+    set(row): sb_row?
+    set(col): sb_col?
+    check(_): "arrows move the caret, not the cell" {row = 0 && col = 2} true
+    key(_): SB_KEY_ENTER
+    sbget(c1): "C1"
+    check(_): "the bar's edit is kept" c1 "=(A1*10+1)"
+    sbshow(c1v): "C1"
+    check(_): "and computes" c1v "11"
+    # Backspace and Delete at the caret
+    key(_): SB_KEY_UP
+    key(_): SB_KEY_F2
+    key(_): SB_KEY_HOME
+    key(_): SB_KEY_DELETE
+    key(_): SB_KEY_END
+    key(_): SB_KEY_BACKSPACE
+    key(_): SB_KEY_ENTER
+    sbget(c1): "C1"
+    check(_): "Delete and Backspace work at the caret" c1 "(A1*10+1"
+    # --- sort by a column heading, preserving adjacent row values
+    sb_sheet_new(_):
+    sbset(_): "A1" "first"
+    sbset(_): "B1" "Zebra"
+    sbset(_): "A2" "second"
+    sbset(_): "B2" "Apple"
+    sbset(_): "A3" "third"
+    sbset(_): "B3" "Apple"
+    sbset(_): "A4" "blank key"
+    inject(_): canvas "pointer" {SB_HEADW + SB_COLW + 20} {SB_BARH + 10} 0
+    settle(_):
+    sbe_bounds(b):
+    encode(bounds): b
+    check(_): "column B heading selects the used column" bounds "[0,1,3,1]"
+    tool(_): "sort-az"
+    sbget(a1): "A1"
+    sbget(a2): "A2"
+    sbget(a4): "A4"
+    check(_): "AZ sorts stably, keeping rows attached and blanks last" {a1 = "second" && a2 = "third" && a4 = "blank key"} true
+    tool(_): "sort-za"
+    sbget(a1): "A1"
+    sbget(a4): "A4"
+    check(_): "ZA sorts descending with blanks last" {a1 = "first" && a4 = "blank key"} true
+    ctrl(_): 90
+    sbget(a1): "A1"
+    check(_): "one undo restores the former order" a1 "second"
+    set(sb_dirty): false!
+    tool(_): "sort-az"
+    sb_is_dirty(dirty):
+    check(_): "sorting the existing order does not dirty the sheet" dirty false
+    set(sb_arow): 1!
+    set(sb_row): 2!
+    tool(_): "sort-za"
+    sbget(a1): "A1"
+    sbget(a2): "A2"
+    check(_): "sort touches only the selected rows" {a1 = "second" && a2 = "first"} true
+    # --- cell formatting survives undo and an ODF round trip
+    set(sb_row): 0!
+    set(sb_col): 0!
+    sbe_anchor(_): false
+    tool(_): "bold"
+    tool(_): "italic"
+    sbf_apply(_): "fill" 16711680
+    sbf_apply(_): "ink" 255
+    sb_cell(cell): 0
+    getf(style): cell "style"
+    check(_): "bold and italic toolbar actions combine" {style & 3} 3
+    ctrl(_): 90
+    getf(undone): cell "style"
+    check(_): "one undo removes the last color" {(undone >> 2) & 33554431} 0
+    ctrl(_): 89
+    sbsheetfods(text):
+    sbsheetload(error): text "fods"
+    sb_cell(cell): 0
+    getf(reloaded): cell "style"
+    check(_): "FODS retains the cell format" reloaded style
+    # --- help
+    key(_): SB_KEY_F1
+    set(d): sb_dialog?
+    check(_): "F1 opens the help box" d "help"
+    canvascount(shapes): canvas
+    check(_): "the help box is drawn" {shapes > 20} true
+    key(_): SB_KEY_ESC
+    set(d): sb_dialog?
+    check(_): "a key closes it" d ""
+    tool(_): "help"
+    set(d): sb_dialog?
+    check(_): "HELP opens it too" d "help"
+    inject(_): canvas "pointer" 50 300 0
+    settle(_):
+    set(d): sb_dialog?
+    check(_): "a click closes it" d ""
+    close(_): window
+    sleep(_): 100
+    set(result): 0
+]
